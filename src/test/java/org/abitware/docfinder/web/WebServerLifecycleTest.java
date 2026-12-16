@@ -1,7 +1,9 @@
 package org.abitware.docfinder.web;
 
 import org.junit.jupiter.api.Test;
+import java.net.BindException;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
@@ -47,6 +49,49 @@ class WebServerLifecycleTest {
         assertEquals("http://[::1]:7070", new WebServer(7070, "::").getBaseUrl());
         assertEquals("http://[::1]:7070", new WebServer(7070, "::1").getBaseUrl());
         assertNotNull(new java.net.URI(new WebServer(7070, "::1").getBaseUrl()).getHost());
+    }
+
+    @Test
+    void shouldFallBackToNextPortWhenConfiguredPortOccupied() throws Exception {
+        int port = findFreePortRun(2);
+        List<ServerSocket> occupied = occupyPortRun(port, 1);
+        try {
+            WebServer server = new WebServer(port, "127.0.0.1");
+            WebServer.BoundedRequestExecutor workers = null;
+            try {
+                server.start();
+                workers = server.lastExecutor;
+                assertTrue(server.isRunning());
+                assertEquals(port + 1, new URL(server.getBaseUrl()).getPort());
+                HttpURLConnection request = (HttpURLConnection) new URL(server.getBaseUrl() + "/").openConnection();
+                request.setConnectTimeout(3000); request.setReadTimeout(3000);
+                try {
+                    assertEquals(200, request.getResponseCode());
+                } finally { request.disconnect(); }
+            } finally {
+                server.stop();
+                if (workers != null) assertDrained(workers);
+            }
+        } finally {
+            closeAll(occupied);
+        }
+    }
+
+    @Test
+    void shouldThrowWhenAllFallbackPortsOccupied() throws Exception {
+        int port = findFreePortRun(10);
+        List<ServerSocket> occupied = occupyPortRun(port, 10);
+        try {
+            WebServer server = new WebServer(port, "127.0.0.1");
+            try {
+                assertThrows(BindException.class, server::start);
+                assertFalse(server.isRunning());
+            } finally {
+                server.stop();
+            }
+        } finally {
+            closeAll(occupied);
+        }
     }
 
     @Test
@@ -156,6 +201,62 @@ class WebServerLifecycleTest {
             server.stop();
             assertDrained(server.lastExecutor);
         }
+    }
+
+    private static int findFreePortRun(int count) throws java.io.IOException {
+        for (int attempt = 0; attempt < 100; attempt++) {
+            int candidate;
+            try (ServerSocket probe = new ServerSocket(0)) {
+                candidate = probe.getLocalPort();
+            }
+            if (candidate <= 1024 || candidate + count - 1 > 65535) continue;
+            if (canBindPortRun(candidate, count)) return candidate;
+        }
+        throw new java.io.IOException("Could not find " + count + " consecutive free ports");
+    }
+
+    private static boolean canBindPortRun(int firstPort, int count) throws java.io.IOException {
+        List<ServerSocket> probes = new ArrayList<>();
+        try {
+            for (int offset = 0; offset < count; offset++) {
+                ServerSocket probe = new ServerSocket();
+                probe.bind(new InetSocketAddress("127.0.0.1", firstPort + offset));
+                probes.add(probe);
+            }
+            return true;
+        } catch (java.io.IOException occupied) {
+            return false;
+        } finally {
+            closeAll(probes);
+        }
+    }
+
+    private static List<ServerSocket> occupyPortRun(int firstPort, int count) throws java.io.IOException {
+        List<ServerSocket> sockets = new ArrayList<>();
+        try {
+            for (int offset = 0; offset < count; offset++) {
+                ServerSocket socket = new ServerSocket();
+                socket.bind(new InetSocketAddress("127.0.0.1", firstPort + offset));
+                sockets.add(socket);
+            }
+            return sockets;
+        } catch (java.io.IOException failure) {
+            closeAll(sockets);
+            throw failure;
+        }
+    }
+
+    private static void closeAll(List<ServerSocket> sockets) throws java.io.IOException {
+        java.io.IOException failure = null;
+        for (ServerSocket socket : sockets) {
+            try {
+                socket.close();
+            } catch (java.io.IOException closeFailure) {
+                if (failure == null) failure = closeFailure;
+                else failure.addSuppressed(closeFailure);
+            }
+        }
+        if (failure != null) throw failure;
     }
 
     private static void assertDrained(WebServer.BoundedRequestExecutor executor) throws InterruptedException {

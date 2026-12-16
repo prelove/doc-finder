@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.Executor;
@@ -75,51 +76,90 @@ public class WebServer {
         this.searchService = svc;
     }
 
-    /** Starts the server; no-op if already running. */
+    /** Starts the server; no-op if already running. Automatic startup may slide
+     *  to the next few ports when the configured one is occupied. */
     public void start() throws IOException {
+        startInternal(true);
+    }
+
+    /** Starts on exactly the configured port. The settings dialog uses this for an
+     *  explicit user choice: silently sliding to another port would save one port in
+     *  config while listening on another. */
+    public void startExact() throws IOException {
+        startInternal(false);
+    }
+
+    private void startInternal(boolean allowFallback) throws IOException {
         lifecycleLock.lock();
         try {
             if (server != null) return;
-            InetSocketAddress addr = new InetSocketAddress(bindAddress, port);
-            HttpServer s = HttpServer.create(addr, 32);
-            // 每次 start 都用全新的 executor 与 semaphore：旧任务的 finally
-            // 只归还旧实例的许可，不会污染新一轮容量。
-            BoundedRequestExecutor workers = null;
-            try {
-                workers = new BoundedRequestExecutor();
-                lastExecutor = workers;
-                s.setExecutor(workers);
 
-                String base = getBaseUrl();
-                ShareHandler shareHandler = new ShareHandler(shareManager, base);
-                SourceManager sourceManager = new SourceManager();
+            int lastCandidatePort = allowFallback ? Math.min(port + 9, 65535) : port;
+            BindException lastBindFailure = null;
+            for (int candidatePort = port; candidatePort <= lastCandidatePort; candidatePort++) {
+                HttpServer s = null;
+                // 每次 start 都用全新的 executor 与 semaphore：旧任务的 finally
+                // 只归还旧实例的许可，不会污染新一轮容量。
+                BoundedRequestExecutor workers = null;
+                try {
+                    InetSocketAddress addr = new InetSocketAddress(bindAddress, candidatePort);
+                    s = HttpServer.create(addr, 32);
+                    workers = new BoundedRequestExecutor();
+                    lastExecutor = workers;
+                    s.setExecutor(workers);
 
-                s.createContext("/api/search",  new SearchHandler(() -> searchService));
-                s.createContext("/api/sources", new SourcesHandler(sourceManager::loadSearchRoots));
-                s.createContext("/api/preview", new PreviewHandler());
-                s.createContext("/api/file",    new FileServeHandler());
-                s.createContext("/api/text",    new TextServeHandler());
-                s.createContext("/api/share",   shareHandler);
-                s.createContext("/share/",      new StaticHandler()); // public share pages → share.html
-                s.createContext("/web/",        new StaticHandler()); // bundled JS / CSS
-                s.createContext("/",            new StaticHandler()); // root → index.html
-                HttpHandler hook = testHandler;
-                if (hook != null) s.createContext("/__test_block", hook);
-                Runnable failpoint = startFailpoint;
-                if (failpoint != null) failpoint.run();
-                s.start();
-                executor = workers;
-                server = s;
-                log.info("Web interface started at http://{}:{}/", bindAddress, port);
-            } catch (RuntimeException | Error failure) {
-                // 启动任一步失败都要释放监听器与 executor，且字段不发布。
-                // JDK 的 HttpServer.stop(0) 对从未 start() 的实例不会关闭
-                // 监听 socket（端口保持绑定），故先尽力 start 再 stop(0)。
-                try { s.start(); } catch (RuntimeException ignored) { }
-                s.stop(0);
-                if (workers != null) workers.shutdownNow();
-                throw failure;
+                    // 端口顺延后分享链接必须指向实际端口；若在 server 字段发布前用
+                    // getBaseUrl()，会退回配置端口，生成的链接全都打不开。
+                    String base = baseUrlForPort(s.getAddress().getPort());
+                    ShareHandler shareHandler = new ShareHandler(shareManager, base);
+                    SourceManager sourceManager = new SourceManager();
+
+                    s.createContext("/api/search",  new SearchHandler(() -> searchService));
+                    s.createContext("/api/sources", new SourcesHandler(sourceManager::loadSearchRoots));
+                    s.createContext("/api/preview", new PreviewHandler());
+                    s.createContext("/api/file",    new FileServeHandler());
+                    s.createContext("/api/text",    new TextServeHandler());
+                    s.createContext("/api/share",   shareHandler);
+                    s.createContext("/share/",      new StaticHandler()); // public share pages → share.html
+                    s.createContext("/web/",        new StaticHandler()); // bundled JS / CSS
+                    s.createContext("/",            new StaticHandler()); // root → index.html
+                    HttpHandler hook = testHandler;
+                    if (hook != null) s.createContext("/__test_block", hook);
+                    Runnable failpoint = startFailpoint;
+                    if (failpoint != null) failpoint.run();
+                    s.start();
+                    executor = workers;
+                    server = s;
+                    log.info("Web interface started at http://{}:{}/", bindAddress, s.getAddress().getPort());
+                    return;
+                } catch (BindException occupied) {
+                    // 端口被别的程序占住不该让 Web 界面静默消失；明确记下放弃哪个端口、
+                    // 改试哪个端口，排查时不必猜。
+                    lastBindFailure = occupied;
+                    if (candidatePort < lastCandidatePort) {
+                        log.warn("Web interface port {} is occupied; trying port {}.",
+                                candidatePort, candidatePort + 1);
+                    } else if (allowFallback) {
+                        log.warn("Web interface port {} is occupied; no fallback ports remain.", candidatePort);
+                    } else {
+                        log.warn("Web interface port {} is occupied; exact binding was requested.", candidatePort);
+                    }
+                } catch (RuntimeException | Error failure) {
+                    // 启动任一步失败都要释放监听器与 executor，且字段不发布。
+                    // JDK 的 HttpServer.stop(0) 对从未 start() 的实例不会关闭
+                    // 监听 socket（端口保持绑定），故先尽力 start 再 stop(0)。
+                    if (s != null) {
+                        try { s.start(); } catch (RuntimeException ignored) { }
+                        s.stop(0);
+                    }
+                    if (workers != null) workers.shutdownNow();
+                    throw failure;
+                }
             }
+
+            if (lastBindFailure != null) throw lastBindFailure;
+            // port 超过 65535 时连第一个候选地址都构造不出来；保持原有参数错误语义。
+            throw new IllegalArgumentException("port out of range: " + port);
         } finally {
             lifecycleLock.unlock();
         }
@@ -156,13 +196,18 @@ public class WebServer {
 
     /** Returns the base URL, e.g. {@code http://127.0.0.1:7070}. */
     public String getBaseUrl() {
+        HttpServer active = server;
+        int actualPort = active == null ? port : active.getAddress().getPort();
+        return baseUrlForPort(actualPort);
+    }
+
+    /** host 处理与对外 getBaseUrl() 保持一致；ShareHandler 启动时用实际绑定端口调用它。 */
+    private String baseUrlForPort(int actualPort) {
         String host = bindAddress;
         if ("0.0.0.0".equals(host)) host = "127.0.0.1";
         else if ("::".equals(host) || "[::]".equals(host)
                 || "0:0:0:0:0:0:0:0".equals(host)) host = "::1";
         if (host.indexOf(':') >= 0 && !host.startsWith("[")) host = "[" + host + "]";
-        HttpServer active = server;
-        int actualPort = active == null ? port : active.getAddress().getPort();
         return "http://" + host + ":" + actualPort;
     }
 
