@@ -3354,7 +3354,9 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
                 new org.abitware.docfinder.web.WebServer(newPort, bind);
         replacement.setSearchService(service);
         if (running) {
-            replacement.start(); // the real bind is the occupancy check
+            // 用户明确输入了一个端口；这里不能像自动启动那样顺延到 +1，
+            // 否则配置里保存的是新端口、实际监听的却是另一个端口，占用检查也被架空。
+            replacement.startExact(); // the real bind is the occupancy check
         } else if (!isWebPortAvailable(bind, newPort)) {
             throw new java.net.BindException("Port " + newPort + " is already in use.");
         }
