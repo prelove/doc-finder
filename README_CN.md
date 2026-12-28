@@ -124,7 +124,8 @@ DocFinder 是一款桌面实用程序，提供类似 Everything 风格的响应�
 ### 只读模式
 - 使用 `StandardOpenOption.READ` 打开文件
 - Tika 在可配置超时的执行器中运行（`IndexSettings.parseTimeoutSec`）
-- 超时/失败时，我们只索引元数据（省略内容字段）
+- 超时/失败时，我们只索引元数据（省略内容字段），并在后台重试：同一文件版本最多再试 3 次，约在 30 秒、2 分钟、10 分钟后进行，时限逐次放宽；文件变化后重新计数
+- **File → Files Without Content…**（或状态栏上的计数）列出这些文件及原因、重试状态，可随时手动重试；重启后列表仍保留
 
 ### 解析内容由 `IndexSettings` 控制
 - `maxFileMB` 大小上限
@@ -239,6 +240,7 @@ java -jar target/docfinder-1.0.0.jar
 - **"Manage Sources…" 似乎很慢** → 检测在后台运行；如果仍然阻塞，请升级到最新构建
 - **"立即轮询（网络源）" 显示无变化** → 确认文件夹标记为**网络**且可访问；NAS 可能反映更新延迟
 - **预览为空** → 文件过大/超时/不支持；增加超时或扩展白名单
+- **能按文件名搜到、按内容搜不到** → 在 **File → Files Without Content…** 查看原因，再用 **Retry Selected** 重试
 - **Windows 日元符号（¥）** → 内部规范化处理；打开使用资源管理器友好路径
 
 --- 

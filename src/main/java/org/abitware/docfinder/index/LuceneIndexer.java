@@ -62,7 +62,6 @@ public class LuceneIndexer implements AutoCloseable {
     private static final String KIND_FILE = "file";
     private static final String KIND_FOLDER = "folder";
     private static final int DEFAULT_MAX_CHARS = 1_000_000;
-    private static final int MAX_ERROR_CACHE_SIZE = 10_000;
     /** 一个批次最多两个互不重叠的 source 遍历虚拟线程。 */
     static final int MAX_SOURCE_WALKERS = 2;
     /** JVM 内全量索引共用的在途任务上限：8 = 解析进程数 4 × 2，覆盖 4 个
@@ -106,8 +105,6 @@ public class LuceneIndexer implements AutoCloseable {
             "/.vol/",
             "/icon\r"
     );
-
-    private static final Map<String, FailedFileState> FAILED_CONTENT_CACHE = new ConcurrentHashMap<>();
 
     /**
      * Bounded registry of recent successful mutations: normalized path →
@@ -236,14 +233,19 @@ public class LuceneIndexer implements AutoCloseable {
         if (path == null) {
             return false;
         }
-        FailedFileState failed = FAILED_CONTENT_CACHE.get(toPathKey(path));
+        ExtractionFailures.Entry failed = ExtractionFailures.get(toPathKey(path));
         if (failed == null) {
             return false;
         }
-        if (failed.size != size || failed.mtime != mtime) {
+        if (!failed.sameVersion(size, mtime)) {
             return true;
         }
-        return System.currentTimeMillis() - failed.recordedAt > FAILED_RETRY_TTL_MS;
+        if (failed.reason() == ExtractionFailures.Reason.NOT_ATTEMPTED) {
+            return extractionAdmissionOpen();
+        }
+        // 重启后恢复的失败项由 ContentRetryService 限速处理，不拖慢启动对账。
+        if (failed.failedAt() == 0L) return false;
+        return System.currentTimeMillis() - failed.failedAt() > FAILED_RETRY_TTL_MS;
     }
 
     /**
@@ -320,6 +322,7 @@ public class LuceneIndexer implements AutoCloseable {
             writer.deleteDocuments(new Term("path", pathStr));
             // A prepared read older than this deletion must not resurrect it.
             recordUpsert(pathStr);
+            ExtractionFailures.clear(pathStr);
             return true;
         } catch (Throwable t) {
             abortOnClose = true;
@@ -349,18 +352,6 @@ public class LuceneIndexer implements AutoCloseable {
     private static final ReentrantLock EXTRACT_STATE_LOCK = new ReentrantLock();
     private static int consecutiveExtractTimeouts;
     private static boolean extractionBreakerOpen;
-
-    private static class FailedFileState {
-        final long size;
-        final long mtime;
-        final long recordedAt;
-
-        FailedFileState(long size, long mtime) {
-            this.size = size;
-            this.mtime = mtime;
-            this.recordedAt = System.currentTimeMillis();
-        }
-    }
 
     /** 索引目录、配置 */
     private final Path indexDir;
@@ -573,7 +564,10 @@ public class LuceneIndexer implements AutoCloseable {
             }
             session.finishDrain();
             commit();
-            if (full) Tombstones.resetForRebuild();
+            if (full) {
+                Tombstones.resetForRebuild();
+                ExtractionFailures.retainIndexed(indexDir);
+            }
             return session.visitedCount.get();
         } catch (IOException | RuntimeException | Error failure) {
             abortOnClose = true;
@@ -773,8 +767,45 @@ public class LuceneIndexer implements AutoCloseable {
         // 排除二进制执行文件
         if (name.endsWith(".exe") || name.endsWith(".dll")) return null;
 
-        String pathStr = Utils.normalizeForIndex(file);
+        Document doc = fileMetadataDoc(file, name, attrs);
+        IsolatedFileAccess.Extraction extracted = null;
+        try {
+            boolean parse;
+            try {
+                parse = shouldParseContent(file, name, attrs.size(), settings, IsolatedFileAccess::isTextLike);
+                if (!parse) clearFailedExtraction(file);
+            } catch (IOException e) {
+                // 探测不到类型时按非文本处理，但不丢弃已知的失败记录。
+                parse = false;
+                ExtractionFailures.Entry known = ExtractionFailures.get(toPathKey(file));
+                if (known != null) markContentMissing(doc, known.reason());
+            }
+            if (!parse) return doc;
+            if (!extractionAdmissionOpen()) {
+                rememberFailedExtraction(file, attrs, ExtractionFailures.Reason.NOT_ATTEMPTED);
+                markContentMissing(doc, ExtractionFailures.Reason.NOT_ATTEMPTED);
+            } else {
+                ExtractionFailures.Reason skipped = skippedExtraction(file, attrs);
+                if (skipped != null) markContentMissing(doc, skipped);
+                else extracted = extractTextReadOnly(file, attrs, settings, sink, extractor, doc);
+            }
+        } catch (Throwable e) {
+            log.warn("Get mime/content error: {}, exception: {}", file, e.getMessage());
+            sink.onError(file, IndexErrorSink.Phase.EXTRACT, e);
+            rememberFailedExtraction(file, attrs, ExtractionFailures.Reason.READ_ERROR);
+            markContentMissing(doc, ExtractionFailures.Reason.READ_ERROR);
+        }
+        if (extracted != null) addContent(doc, extracted);
+        return doc;
+    }
 
+    /** 标记只有文件名可搜的文档，重启后据此恢复失败列表。 */
+    private static void markContentMissing(Document doc, ExtractionFailures.Reason reason) {
+        doc.add(new StringField(ExtractionFailures.FIELD, reason.name(), Field.Store.YES));
+    }
+
+    private static Document fileMetadataDoc(Path file, String name, BasicFileAttributes attrs) {
+        String pathStr = Utils.normalizeForIndex(file);
         Document doc = new Document();
         doc.add(new StringField("path", pathStr, Field.Store.YES));
         doc.add(new StringField("path_scope", PathScope.normalizeIndexedPath(file), Field.Store.NO));
@@ -787,31 +818,73 @@ public class LuceneIndexer implements AutoCloseable {
         doc.add(new StoredField("size", attrs.size()));
         doc.add(new StoredField("ctime", attrs.creationTime().toMillis()));
         doc.add(new StoredField("atime", attrs.lastAccessTime().toMillis()));
+        return doc;
+    }
 
-        String mime = null;
-        String content = "";
-        try {
-            if (shouldParseContent(file, name, attrs.size(), settings)
-                    && extractionAdmissionOpen()
-                    && !shouldSkipContentExtraction(file, attrs)) {
-                IsolatedFileAccess.Extraction extracted = extractTextReadOnly(file, attrs, settings, sink, extractor);
-                if (extracted != null) {
-                    content = extracted.getText();
-                    mime = extracted.getMimeType();
-                }
-            }
-        } catch (Throwable e) {
-            log.warn("Get mime/content error: {}, exception: {}", file, e.getMessage());
-            sink.onError(file, IndexErrorSink.Phase.EXTRACT, e);
-        }
-
+    private static void addContent(Document doc, IsolatedFileAccess.Extraction extracted) {
+        String mime = extracted.getMimeType();
+        String content = extracted.getText();
         if (mime != null) doc.add(new StringField("mime", mime, Field.Store.YES));
         if (!content.isEmpty()) {
             doc.add(new TextField("content", content, Field.Store.NO));
             doc.add(new TextField("content_zh", content, Field.Store.NO));
             doc.add(new TextField("content_ja", content, Field.Store.NO));
         }
-        return doc;
+    }
+
+    /* --------------------------- 失败正文重试 --------------------------- */
+
+    /** 一次后台正文重试：开始时已取得代次基线与属性，尚未解析。 */
+    static final class ContentRetry {
+        private final Path path;
+        private final BasicFileAttributes attrs;
+        private final long preparedAt;
+
+        private ContentRetry(Path path, BasicFileAttributes attrs, long preparedAt) {
+            this.path = path;
+            this.attrs = attrs;
+            this.preparedAt = preparedAt;
+        }
+
+        boolean matches(ExtractionFailures.Entry entry) {
+            return entry.sameVersion(attrs.size(), attrs.lastModifiedTime().toMillis());
+        }
+
+        /** 解析成功返回可写入的完整文档；解析器报告失败时返回 null。不影响索引轮次的熔断计数。 */
+        PreparedUpsert extract(IndexSettings settings, int timeoutMs, ExtractFn extractor) throws IOException {
+            IsolatedFileAccess.Extraction extracted = extractor.extract(path, maxExtractChars(settings), timeoutMs);
+            if (!extracted.isSuccessful()) return null;
+            Document doc = fileMetadataDoc(path, path.getFileName().toString(), attrs);
+            addContent(doc, extracted);
+            return new PreparedUpsert(toPathKey(path), doc, preparedAt);
+        }
+
+        void recordFailure(ExtractionFailures.Entry attempted, ExtractionFailures.Reason reason) {
+            ExtractionFailures.recordRetry(attempted, attrs.size(), attrs.lastModifiedTime().toMillis(), reason);
+        }
+    }
+
+    /** 读取属性并确认仍需解析；按当前设置不再解析时返回 null。读不到属性或无法探测类型时抛出 IOException。 */
+    static ContentRetry beginContentRetry(Path path, Path indexDir, IndexSettings settings, TextProbe probe)
+            throws IOException {
+        long preparedAt = System.nanoTime();
+        if (!shouldIndexPath(path, indexDir, settings)) return null;
+        BasicFileAttributes attrs = sourceAttributes(path);
+        if (attrs.isDirectory()
+                || !shouldParseContent(path, path.getFileName().toString(), attrs.size(), settings, probe)) return null;
+        return new ContentRetry(path, attrs, preparedAt);
+    }
+
+    static ExtractionFailures.Reason failureReason(Exception failure) {
+        if (failure.getCause() instanceof java.util.concurrent.TimeoutException) {
+            return ExtractionFailures.Reason.TIMEOUT;
+        }
+        return failure.getCause() instanceof RejectedExecutionException
+                ? ExtractionFailures.Reason.NOT_ATTEMPTED : ExtractionFailures.Reason.READ_ERROR;
+    }
+
+    private static int maxExtractChars(IndexSettings settings) {
+        return settings.maxExtractChars > 0 ? Math.min(settings.maxExtractChars, DEFAULT_MAX_CHARS) : DEFAULT_MAX_CHARS;
     }
 
     /* --------------------------- 规则/工具 --------------------------- */
@@ -882,15 +955,15 @@ public class LuceneIndexer implements AutoCloseable {
 
     /** 测试接缝：清空失败缓存与熔断状态，保证用例间不互相污染。 */
     static void resetExtractionStateForTests() {
-        FAILED_CONTENT_CACHE.clear();
+        ExtractionFailures.clearAll();
         resetExtractionRunState();
     }
 
     private static IsolatedFileAccess.Extraction extractTextReadOnly(Path file, BasicFileAttributes attrs,
                                                                      IndexSettings settings, IndexErrorSink sink,
-                                                                     ExtractFn extractor) {
+                                                                     ExtractFn extractor, Document doc) {
         try {
-            int maxChars = settings.maxExtractChars > 0 ? Math.min(settings.maxExtractChars, DEFAULT_MAX_CHARS) : DEFAULT_MAX_CHARS;
+            int maxChars = maxExtractChars(settings);
             long timeout = Math.max(1L, settings.parseTimeoutSec) * 1000L;
             IsolatedFileAccess.Extraction extracted = extractor.extract(file, maxChars, (int) Math.min(Integer.MAX_VALUE, timeout));
             // 一次成功返回（即使 isSuccessful=false）仍重置连续超时计数；
@@ -903,7 +976,8 @@ public class LuceneIndexer implements AutoCloseable {
             }
             if (extracted.isSuccessful()) clearFailedExtraction(file);
             else {
-                rememberFailedExtraction(file, attrs);
+                rememberFailedExtraction(file, attrs, ExtractionFailures.Reason.PARSE_ERROR);
+                markContentMissing(doc, ExtractionFailures.Reason.PARSE_ERROR);
                 sink.onError(file, IndexErrorSink.Phase.EXTRACT,
                         new IOException("Extraction reported unsuccessful"));
             }
@@ -922,7 +996,9 @@ public class LuceneIndexer implements AutoCloseable {
             } finally {
                 EXTRACT_STATE_LOCK.unlock();
             }
-            rememberFailedExtraction(file, attrs);
+            ExtractionFailures.Reason reason = failureReason(e);
+            rememberFailedExtraction(file, attrs, reason);
+            markContentMissing(doc, reason);
             sink.onError(file, IndexErrorSink.Phase.EXTRACT, e);
             log.warn("Isolated extraction failed for {}: {}", file, e.getMessage());
             return null;
@@ -944,40 +1020,32 @@ public class LuceneIndexer implements AutoCloseable {
         };
     }
 
-    private static boolean shouldSkipContentExtraction(Path file, BasicFileAttributes attrs) {
-        String key = toPathKey(file);
-        FailedFileState failed = FAILED_CONTENT_CACHE.get(key);
-        if (failed == null) {
-            return false;
+    /** 同一版本刚失败过则返回其原因，本次跳过解析；null 表示应当解析。 */
+    private static ExtractionFailures.Reason skippedExtraction(Path file, BasicFileAttributes attrs) {
+        ExtractionFailures.Entry failed = ExtractionFailures.get(toPathKey(file));
+        if (failed == null || failed.reason() == ExtractionFailures.Reason.NOT_ATTEMPTED
+                || !failed.sameVersion(attrs.size(), attrs.lastModifiedTime().toMillis())
+                || System.currentTimeMillis() - failed.failedAt() > FAILED_RETRY_TTL_MS) {
+            return null;
         }
-        long size = attrs.size();
-        long mtime = attrs.lastModifiedTime().toMillis();
-        if (System.currentTimeMillis() - failed.recordedAt > FAILED_RETRY_TTL_MS) {
-            FAILED_CONTENT_CACHE.remove(key);
-            return false; // retry window expired — parse again
-        }
-        return failed.size == size && failed.mtime == mtime;
+        return failed.reason();
     }
 
-    private static void rememberFailedExtraction(Path file, BasicFileAttributes attrs) {
-        if (attrs == null) {
-            return;
-        }
-        if (FAILED_CONTENT_CACHE.size() > MAX_ERROR_CACHE_SIZE) {
-            FAILED_CONTENT_CACHE.clear();
-        }
-        FAILED_CONTENT_CACHE.put(toPathKey(file), new FailedFileState(attrs.size(), attrs.lastModifiedTime().toMillis()));
+    private static void rememberFailedExtraction(Path file, BasicFileAttributes attrs, ExtractionFailures.Reason reason) {
+        ExtractionFailures.record(toPathKey(file), attrs.size(), attrs.lastModifiedTime().toMillis(), reason);
     }
 
     private static void clearFailedExtraction(Path file) {
-        FAILED_CONTENT_CACHE.remove(toPathKey(file));
+        ExtractionFailures.clear(toPathKey(file));
     }
 
     private static String toPathKey(Path file) {
         return Utils.normalizeForIndex(file);
     }
 
-    private static boolean shouldParseContent(Path file, String name, long sizeBytes, IndexSettings settings) {
+    /** 未知扩展名需要探测文件头；探测失败时抛出 IOException，不等同于“不解析”。 */
+    private static boolean shouldParseContent(Path file, String name, long sizeBytes, IndexSettings settings,
+                                              TextProbe probe) throws IOException {
         if (sizeBytes <= 0 || sizeBytes > settings.maxFileMB * 1024L * 1024L) return false;
         String ext = getExt(name);
         if (settings.includeExt != null && settings.includeExt.contains(ext)) return true;
@@ -989,11 +1057,7 @@ public class LuceneIndexer implements AutoCloseable {
         }
 
         if (settings.textExts != null && settings.textExts.contains(ext)) return true;
-        try {
-            return IsolatedFileAccess.isTextLike(file, 1000);
-        } catch (IOException e) {
-            return false;
-        }
+        return probe.isTextLike(file, 1000);
     }
 
     /* --------------------------- 批处理会话（§3） --------------------------- */
@@ -1004,6 +1068,11 @@ public class LuceneIndexer implements AutoCloseable {
     /** 提取函数接缝：批处理可注入可控实现替代 IsolatedFileAccess.extract。 */
     interface ExtractFn {
         IsolatedFileAccess.Extraction extract(Path path, int maxChars, int timeoutMs) throws IOException;
+    }
+
+    /** 文本类型探测接缝：重试服务的测试可注入探测失败。 */
+    interface TextProbe {
+        boolean isTextLike(Path path, int timeoutMs) throws IOException;
     }
 
     /** 错误分类事件：sink 不得抛异常、改变返回值或做 I/O。 */

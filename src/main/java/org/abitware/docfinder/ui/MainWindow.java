@@ -145,6 +145,16 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
 	/** Dedicated watch-state slot — must not overwrite the main status text. */
 	private final JLabel watchStatusLabel = new JLabel(" ");
 	private final JProgressBar progressBar = new JProgressBar();
+	/** Hidden while every indexed file has its content; opens the failure list. */
+	private final JButton extractionFailuresButton = new JButton();
+	private final javax.swing.Timer extractionFailuresTimer =
+			new javax.swing.Timer(2000, e -> refreshExtractionFailuresButton());
+	private final org.abitware.docfinder.index.ContentRetryService contentRetryService =
+			new org.abitware.docfinder.index.ContentRetryService(
+					() -> new org.abitware.docfinder.index.SourceManager().getIndexDir(),
+					() -> new org.abitware.docfinder.index.ConfigManager().loadIndexSettings(),
+					this::onIndexCommit);
+	private ExtractionFailuresDialog extractionFailuresDialog;
 	private final JToggleButton previewToggle = new JToggleButton("Preview");
 	private int lastDividerLocation = -1;
 
@@ -267,6 +277,8 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
 			liveWatchToggle.setSelected(true);
 		}
 		applyLiveWatchIntent(false);
+		contentRetryService.start();
+		extractionFailuresTimer.start();
 
 		lafListener = evt -> {
 			if ("lookAndFeel".equals(evt.getPropertyName())) {
@@ -565,6 +577,11 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
 		previewToggle.addActionListener(e -> setPreviewVisible(previewToggle.isSelected()));
 
 		JPanel east = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+		extractionFailuresButton.setVisible(false);
+		extractionFailuresButton.setToolTipText("Only the names of these files are searchable. Click for details.");
+		extractionFailuresButton.putClientProperty("JButton.buttonType", "borderless");
+		extractionFailuresButton.addActionListener(e -> onShowExtractionFailures());
+		east.add(extractionFailuresButton);
 		east.add(watchStatusLabel);
 		east.add(previewToggle);
 		east.add(progressBar);
@@ -572,6 +589,12 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
 		bottom.add(progressLabel, BorderLayout.CENTER);
 		bottom.add(east, BorderLayout.EAST);
 		return bottom;
+	}
+
+	private void refreshExtractionFailuresButton() {
+		int count = org.abitware.docfinder.index.ExtractionFailures.count();
+		extractionFailuresButton.setText(ExtractionFailuresDialog.countText(count));
+		extractionFailuresButton.setVisible(count > 0);
 	}
 
 	private void setPreviewVisible(boolean visible) {
@@ -3046,6 +3069,8 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
 
                 "<h3>Indexing Tips</h3>" + "<ul>"
                 + "<li>Use <b>File → Indexing Settings…</b> to adjust max size, timeout, and include/exclude patterns.</li>"
+                + "<li><b>File → Files Without Content…</b> lists files whose text could not be extracted (only their names are searchable). They are retried in the background up to "
+                + org.abitware.docfinder.index.ExtractionFailures.MAX_AUTO_RETRIES + " times; <b>Retry All</b> starts over.</li>"
                 + "<li><b>Poll Network Sources Now</b> runs a one-time network sync without blocking the UI.</li>"
                 + "</ul>" +
 
@@ -3088,6 +3113,23 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
     }
 
     @Override
+    public void onShowExtractionFailures() {
+        if (extractionFailuresDialog == null || !extractionFailuresDialog.isDisplayable()) {
+            extractionFailuresDialog = new ExtractionFailuresDialog(this, contentRetryService::retryNow,
+                    contentRetryService::currentPath, path -> {
+                        try {
+                            revealInExplorer(path);
+                        } catch (Exception ex) {
+                            JOptionPane.showMessageDialog(extractionFailuresDialog,
+                                    "Could not open the folder:\n" + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
+                        }
+                    });
+        }
+        extractionFailuresDialog.setVisible(true);
+        extractionFailuresDialog.toFront();
+    }
+
+    @Override
     public void onExit() {
         // Gracefully stop local file watch & network polling (if enabled).
         // Intent is dropped first so a queued activation cannot restart it,
@@ -3102,6 +3144,7 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
                 liveService.close();
                 liveService = null;
             }
+            contentRetryService.close();
             if (netPollToggle != null && netPollToggle.isSelected()) {
                 netPollToggle.setSelected(false);
                 toggleNetPolling();
@@ -3609,6 +3652,8 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
 	@Override
 	public void dispose() {
 		windowClosed = true;
+		contentRetryService.close();
+		extractionFailuresTimer.stop();
         Thread webStop = new Thread(this::shutdownWebServer, "docfinder-web-close");
         webStop.setDaemon(true);
         webStop.start();
