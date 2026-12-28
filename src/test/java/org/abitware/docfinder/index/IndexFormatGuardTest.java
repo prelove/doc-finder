@@ -12,6 +12,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.ZipInputStream;
 
@@ -56,6 +57,23 @@ class IndexFormatGuardTest {
         assertFalse(Files.exists(base.resolve("deleted-paths-index")));
         assertEquals(IndexFormatGuard.State.INDEX_REBUILD_REQUIRED,
                 IndexFormatGuard.prepare(base.resolve("index"), base).state());
+    }
+
+    @Test
+    void shouldReleaseWriteLockBeforeRenamingOldIndexes() throws Exception {
+        // Windows 拒绝重命名含有已打开 write.lock 的目录；Linux 允许，所以在改名时直接探测锁。
+        List<Path> moved = new ArrayList<>();
+        IndexFormatGuard.Result result = IndexFormatGuard.prepare(base.resolve("index"), base,
+                (source, target) -> {
+                    try (FSDirectory directory = FSDirectory.open(source);
+                            Lock lock = directory.obtainLock(IndexWriter.WRITE_LOCK_NAME)) {
+                        lock.ensureValid();
+                    }
+                    Files.move(source, target);
+                    moved.add(source);
+                });
+        assertEquals(List.of(base.resolve("index"), base.resolve("deleted-paths-index")), moved);
+        assertEquals(2, result.backups().size());
     }
 
     @Test
