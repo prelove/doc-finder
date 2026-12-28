@@ -2,7 +2,6 @@
 
 _Local file name & content search for Windows / macOS / Linux. Fast UI, read‑only indexing, multilingual search, wildcard filename queries, and live updates._
 
-> UI text is **English**. Code comments are **Chinese**. Minimum runtime: **Java 21**. Build with **Maven**.
 
 ---
 
