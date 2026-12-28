@@ -45,6 +45,9 @@ public class MenuBarPanel extends JMenuBar {
         void onExit();
         void onShowLogViewer();
 
+        /** Called when the user asks which files are missing their content. */
+        void onShowExtractionFailures();
+
         /** Called when the user toggles the web server menu item. */
         void onToggleWebServer();
 
@@ -94,6 +97,13 @@ public class MenuBarPanel extends JMenuBar {
             if (menuListener != null) menuListener.onRebuildIndex();
         });
         file.add(rebuildItem);
+
+        JMenuItem failuresItem = new JMenuItem("Files Without Content...");
+        failuresItem.setToolTipText("Show files whose text could not be extracted, and retry them");
+        failuresItem.addActionListener(e -> {
+            if (menuListener != null) menuListener.onShowExtractionFailures();
+        });
+        file.add(failuresItem);
 
         file.addSeparator();
 

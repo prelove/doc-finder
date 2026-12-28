@@ -83,6 +83,10 @@ _Local file name & content search. Fast, read‑only, and multilingual._
 - **Rebuild Index (Full)**：在索引协调器内执行，从 `deleteAll` 到最终主索引提交为同一原子事务。重建期间 UI 暂停搜索，但最终提交成功前保留旧的已提交索引；先尝试 Index All Sources 补字段，仍有旧记录阻断时再备份并在维护时段手动执行。
 - **Indexing Settings…**：调整解析上限、超时和 include/exclude 规则（含 `maxExtractChars` 与 `textMaxBytes`）。
 - **Read‑only parsing**（只读解析）：使用 Apache Tika，带超时与大小上限；文本类文件通过扩展名、MIME 与启发式判定，未知扩展名但可识别为文本也会尝试索引。
+- **Files Without Content…**（正文缺失的文件）：正文提取超时或失败时，文件暂时只能按名称搜到。此处列出这些文件、原因和重试状态，状态栏也会显示数量。
+  - 后台自动重试最多 3 次（约 30 秒、2 分钟、10 分钟后，时限逐次放宽），成功后正文立即可搜；来源离线时推迟，不消耗次数。
+  - 3 次后显示 `Gave up`；文件变化后会重新计数，也可用 **Retry Selected** / **Retry All** 重新开始。损坏或加密的文件重试通常仍会失败。
+  - 升级前已建立的索引没有失败标记，需先执行一次 **Index All Sources**。
 
 > 文本判定：首 4KB 无 NUL 且可打印 ASCII 比例高（≥0.85）。
 

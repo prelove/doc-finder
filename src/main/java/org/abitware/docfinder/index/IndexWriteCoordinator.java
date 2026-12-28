@@ -13,6 +13,11 @@ public final class IndexWriteCoordinator {
     private IndexWriteCoordinator() {
     }
 
+    /** 是否有写入正在进行；仅供后台任务让路，不能替代加锁。 */
+    static boolean isBusy() {
+        return WRITE_LOCK.isLocked();
+    }
+
     public static void run(Runnable runnable) {
         WRITE_LOCK.lock();
         try {

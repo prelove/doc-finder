@@ -123,7 +123,8 @@ DocFinder is a desktop utility that lets you search **file names and file conten
 - **Read‑only**:
   - Open files with `StandardOpenOption.READ`.
   - Tika runs inside an executor with a configurable timeout (`IndexSettings.parseTimeoutSec`).
-  - On timeout/failure, we index metadata only (content fields omitted).
+  - On timeout/failure, we index metadata only (content fields omitted) and retry in the background: up to 3 more attempts per file version, after about 30 s, 2 min and 10 min, each with a longer timeout. A changed file starts over.
+  - **File → Files Without Content…** (or the count in the status bar) lists the affected files with the reason and retry state, and can retry them on demand. The list survives a restart.
 - **What gets parsed** is controlled by `IndexSettings`:
   - `maxFileMB` size cap.
   - `includeExt` document allowlist (e.g., pdf/docx/xlsx/pptx/html…).
@@ -258,6 +259,7 @@ Paths are relative to the JVM working directory (`user.dir`), which may differ f
 - **"Manage Sources…" seems slow** → detection runs in background; upgrade to latest build if you still see blocking.
 - **"Poll Network Sources Now" shows no changes** → verify the folder is marked **Network** and reachable; NAS may reflect updates with delay.
 - **Preview empty in desktop app** → file too large/timeout/unsupported; increase timeout or extend allowlist.
+- **A file is found by name but not by content** → check **File → Files Without Content…** for the reason, then use **Retry Selected**.
 - **Web preview not working** → ensure web server is enabled (`File → Enable Web Server`); check browser console for errors; verify file permissions.
 - **Web preview shows encoding issues** → charset detection attempts UTF-8, GBK, windows-1252, and UTF-16; some rare encodings may not display correctly.
 - **Large text files don't preview** → files over 512KB are truncated for browser performance; download the file to view completely.
