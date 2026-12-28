@@ -320,6 +320,40 @@ class LuceneIndexerConcurrencyTest {
         assertManifestAndQueries(serial2, parallel2, both);
     }
 
+    /** 大量小文件会密集争用 Lucene 的写入线程池锁；用虚拟线程时载体线程被占满，索引永久卡死。 */
+    @Test
+    void shouldFinishFullIndexOfManySmallFiles() throws Exception {
+        int files = 8000;
+        Path source = Files.createDirectories(temporary.resolve("many-small"));
+        for (int i = 0; i < files; i++) Files.writeString(source.resolve("f" + i + ".txt"), "body " + i);
+        AtomicInteger onVirtualThread = new AtomicInteger();
+        BatchOptions options = options(Scheduling.PARALLEL, new BatchObserver() {
+            private void check() {
+                if (Thread.currentThread().isVirtual()) onVirtualThread.incrementAndGet();
+            }
+            @Override public void onDispatchAttempt(Path path, boolean directory) { check(); }
+            @Override public void beforeUpdate(Path path) { check(); }
+        });
+        options.extractor = (path, maxChars, timeoutMs) ->
+                IsolatedFileAccess.Extraction.of("body", "text/plain", false, true);
+        Path index = temporary.resolve("many-small-index");
+        // 守护线程：真的卡死时用例按时失败，不拖住测试进程。
+        ExecutorService owner = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon(true).factory());
+        LuceneIndexer indexer = new LuceneIndexer(index, settings(), options);
+        try {
+            for (int round = 0; round < 3; round++) {
+                int visited = owner.submit(() -> indexer.indexFolders(List.of(source), true))
+                        .get(60, TimeUnit.SECONDS);
+                assertEquals(files + 1, visited);
+            }
+            owner.submit(() -> { indexer.close(); return null; }).get(60, TimeUnit.SECONDS);
+        } finally {
+            owner.shutdownNow();
+        }
+        assertEquals(files + 1, numDocs(index));
+        assertEquals(0, onVirtualThread.get(), "traversal and Lucene writes must stay on platform threads");
+    }
+
     @Test
     void shouldSerializeOverlappingSources() throws Exception {
         Path root = Files.createDirectories(temporary.resolve("overlap-root"));
