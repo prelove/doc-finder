@@ -196,9 +196,14 @@
     });
   }
 
+  /** Drops views that were replaced, so that browsing many files does not keep them in memory. */
+  function pruneViews() {
+    activeViews = activeViews.filter(function(view) { return view.root.isConnected; });
+  }
+
   // Diagram colors are baked into the SVG, so a theme switch needs a new rendering.
   new MutationObserver(function() {
-    activeViews = activeViews.filter(function(view) { return view.root.isConnected; });
+    pruneViews();
     activeViews.forEach(function(view) {
       if (view.theme && view.theme !== currentTheme()) renderDiagrams(view);
     });
@@ -280,6 +285,7 @@
 
       container.replaceChildren(root);
       var view = { root: root, diagrams: diagrams, theme: null };
+      pruneViews();
       activeViews.push(view);
       renderDiagrams(view);
     });
