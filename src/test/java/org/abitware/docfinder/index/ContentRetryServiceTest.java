@@ -75,7 +75,8 @@ class ContentRetryServiceTest {
     }
 
     private ContentRetryService service(LuceneIndexer.ExtractFn extractor) {
-        return new ContentRetryService(() -> index, () -> settings, commits::incrementAndGet, extractor);
+        return new ContentRetryService(() -> index, () -> settings, commits::incrementAndGet, extractor,
+                IsolatedFileAccess::isTextLike);
     }
 
     /** 足够晚的时刻：除已用完次数的项外全部到期。 */
@@ -143,7 +144,9 @@ class ContentRetryServiceTest {
     void shouldGiveChangedFileAFreshRetryBudget() throws Exception {
         String key = Utils.normalizeForIndex(file("a.txt"));
         ExtractionFailures.record(key, 1, 1, TIMEOUT);
-        for (int i = 0; i < ExtractionFailures.MAX_AUTO_RETRIES; i++) ExtractionFailures.recordRetry(key, 1, 1, TIMEOUT);
+        for (int i = 0; i < ExtractionFailures.MAX_AUTO_RETRIES; i++) {
+            ExtractionFailures.recordRetry(ExtractionFailures.get(key), 1, 1, TIMEOUT);
+        }
         assertTrue(ExtractionFailures.get(key).exhausted());
         ExtractionFailures.record(key, 1, 1, TIMEOUT);
         assertTrue(ExtractionFailures.get(key).exhausted(), "same version keeps its spent budget");
@@ -198,6 +201,38 @@ class ContentRetryServiceTest {
         }
         assertEquals(0, hits("name", "slow.txt"));
         assertNull(entry(slow));
+    }
+
+    @Test
+    void shouldNotRelistFileDeletedOrReindexedWhileRetryFails() throws Exception {
+        Path deleted = file("a-deleted.txt");
+        Path fixed = file("b-fixed.txt");
+        indexSource(TIMES_OUT, false);
+        try (ContentRetryService retry = service((path, maxChars, timeoutMs) -> {
+            try (LuceneIndexer indexer = new LuceneIndexer(index, settings)) {
+                if (path.equals(deleted)) assertTrue(indexer.tryDeletePath(path));
+                else ExtractionFailures.clear(Utils.normalizeForIndex(path)); // 索引轮次提取成功
+            }
+            throw timeout();
+        })) {
+            retry.runDue(later());
+        }
+        assertNull(entry(deleted));
+        assertNull(entry(fixed));
+    }
+
+    @Test
+    void shouldKeepFailureWhenTypeProbeFails() throws Exception {
+        Path unknown = file("notes.unknownext"); // 未知扩展名依赖文件头探测
+        indexSource(TIMES_OUT, false);
+        assertEquals(TIMEOUT, entry(unknown).reason());
+        try (ContentRetryService retry = new ContentRetryService(() -> index, () -> settings, commits::incrementAndGet,
+                (path, maxChars, timeoutMs) -> fail("must not parse"),
+                (path, timeoutMs) -> { throw timeout(); })) {
+            retry.runDue(later());
+        }
+        assertEquals(0, entry(unknown).retries());
+        assertTrue(ExtractionFailures.due(System.currentTimeMillis()).isEmpty());
     }
 
     @Test

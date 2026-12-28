@@ -40,6 +40,7 @@ public final class ContentRetryService implements AutoCloseable {
     private final Supplier<IndexSettings> settingsSource;
     private final Runnable onAfterCommit;
     private final LuceneIndexer.ExtractFn extractor;
+    private final LuceneIndexer.TextProbe probe;
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(runnable -> {
         Thread thread = new Thread(runnable, "docfinder-content-retry");
         thread.setDaemon(true);
@@ -52,16 +53,18 @@ public final class ContentRetryService implements AutoCloseable {
 
     public ContentRetryService(Supplier<Path> indexDirectory, Supplier<IndexSettings> settingsSource,
                                Runnable onAfterCommit) {
-        this(indexDirectory, settingsSource, onAfterCommit, IsolatedFileAccess::extract);
+        this(indexDirectory, settingsSource, onAfterCommit, IsolatedFileAccess::extract, IsolatedFileAccess::isTextLike);
     }
 
-    /** 测试接缝：注入可控提取函数。 */
+    /** 测试接缝：注入可控的提取与类型探测函数。 */
     ContentRetryService(Supplier<Path> indexDirectory, Supplier<IndexSettings> settingsSource,
-                        Runnable onAfterCommit, LuceneIndexer.ExtractFn extractor) {
+                        Runnable onAfterCommit, LuceneIndexer.ExtractFn extractor,
+                        LuceneIndexer.TextProbe probe) {
         this.indexDirectory = indexDirectory;
         this.settingsSource = settingsSource;
         this.onAfterCommit = onAfterCommit;
         this.extractor = extractor;
+        this.probe = probe;
     }
 
     public void start() {
@@ -143,9 +146,9 @@ public final class ContentRetryService implements AutoCloseable {
                 ExtractionFailures.postpone(entry, POSTPONE_MS);
                 return null;
             }
-            retry = LuceneIndexer.beginContentRetry(path, indexDir, settings);
+            retry = LuceneIndexer.beginContentRetry(path, indexDir, settings, probe);
         } catch (IOException e) {
-            // 连属性都读不到：来源离线或文件暂时不可见，不消耗解析重试次数。
+            // 连属性或文件头都读不到：来源离线或文件暂时不可见，不消耗解析重试次数。
             if (stopping()) return null;
             ExtractionFailures.postpone(entry, POSTPONE_MS);
             noteTimeout(e.getCause() instanceof TimeoutException);
@@ -162,7 +165,7 @@ public final class ContentRetryService implements AutoCloseable {
             LuceneIndexer.PreparedUpsert prepared = retry.extract(settings,
                     (int) Math.min(Integer.MAX_VALUE, timeoutSec * 1000L), extractor);
             noteTimeout(false);
-            if (prepared == null) retry.recordFailure(ExtractionFailures.Reason.PARSE_ERROR);
+            if (prepared == null) retry.recordFailure(entry, ExtractionFailures.Reason.PARSE_ERROR);
             return prepared;
         } catch (IOException | RuntimeException e) {
             if (stopping()) return null;
@@ -171,7 +174,7 @@ public final class ContentRetryService implements AutoCloseable {
                 ExtractionFailures.postpone(entry, STALL_PAUSE_MS);
                 return null;
             }
-            retry.recordFailure(reason);
+            retry.recordFailure(entry, reason);
             noteTimeout(reason == ExtractionFailures.Reason.TIMEOUT);
             log.info("Content retry failed for {}: {}", path, e.getMessage());
             return null;

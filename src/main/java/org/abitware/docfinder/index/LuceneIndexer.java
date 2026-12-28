@@ -770,9 +770,18 @@ public class LuceneIndexer implements AutoCloseable {
         Document doc = fileMetadataDoc(file, name, attrs);
         IsolatedFileAccess.Extraction extracted = null;
         try {
-            if (!shouldParseContent(file, name, attrs.size(), settings)) {
-                clearFailedExtraction(file);
-            } else if (!extractionAdmissionOpen()) {
+            boolean parse;
+            try {
+                parse = shouldParseContent(file, name, attrs.size(), settings, IsolatedFileAccess::isTextLike);
+                if (!parse) clearFailedExtraction(file);
+            } catch (IOException e) {
+                // 探测不到类型时按非文本处理，但不丢弃已知的失败记录。
+                parse = false;
+                ExtractionFailures.Entry known = ExtractionFailures.get(toPathKey(file));
+                if (known != null) markContentMissing(doc, known.reason());
+            }
+            if (!parse) return doc;
+            if (!extractionAdmissionOpen()) {
                 rememberFailedExtraction(file, attrs, ExtractionFailures.Reason.NOT_ATTEMPTED);
                 markContentMissing(doc, ExtractionFailures.Reason.NOT_ATTEMPTED);
             } else {
@@ -850,18 +859,19 @@ public class LuceneIndexer implements AutoCloseable {
             return new PreparedUpsert(toPathKey(path), doc, preparedAt);
         }
 
-        void recordFailure(ExtractionFailures.Reason reason) {
-            ExtractionFailures.recordRetry(toPathKey(path), attrs.size(), attrs.lastModifiedTime().toMillis(), reason);
+        void recordFailure(ExtractionFailures.Entry attempted, ExtractionFailures.Reason reason) {
+            ExtractionFailures.recordRetry(attempted, attrs.size(), attrs.lastModifiedTime().toMillis(), reason);
         }
     }
 
-    /** 读取属性并确认仍需解析；按当前设置不再解析时返回 null。读不到属性时抛出 IOException。 */
-    static ContentRetry beginContentRetry(Path path, Path indexDir, IndexSettings settings) throws IOException {
+    /** 读取属性并确认仍需解析；按当前设置不再解析时返回 null。读不到属性或无法探测类型时抛出 IOException。 */
+    static ContentRetry beginContentRetry(Path path, Path indexDir, IndexSettings settings, TextProbe probe)
+            throws IOException {
         long preparedAt = System.nanoTime();
         if (!shouldIndexPath(path, indexDir, settings)) return null;
         BasicFileAttributes attrs = sourceAttributes(path);
         if (attrs.isDirectory()
-                || !shouldParseContent(path, path.getFileName().toString(), attrs.size(), settings)) return null;
+                || !shouldParseContent(path, path.getFileName().toString(), attrs.size(), settings, probe)) return null;
         return new ContentRetry(path, attrs, preparedAt);
     }
 
@@ -1033,7 +1043,9 @@ public class LuceneIndexer implements AutoCloseable {
         return Utils.normalizeForIndex(file);
     }
 
-    private static boolean shouldParseContent(Path file, String name, long sizeBytes, IndexSettings settings) {
+    /** 未知扩展名需要探测文件头；探测失败时抛出 IOException，不等同于“不解析”。 */
+    private static boolean shouldParseContent(Path file, String name, long sizeBytes, IndexSettings settings,
+                                              TextProbe probe) throws IOException {
         if (sizeBytes <= 0 || sizeBytes > settings.maxFileMB * 1024L * 1024L) return false;
         String ext = getExt(name);
         if (settings.includeExt != null && settings.includeExt.contains(ext)) return true;
@@ -1045,11 +1057,7 @@ public class LuceneIndexer implements AutoCloseable {
         }
 
         if (settings.textExts != null && settings.textExts.contains(ext)) return true;
-        try {
-            return IsolatedFileAccess.isTextLike(file, 1000);
-        } catch (IOException e) {
-            return false;
-        }
+        return probe.isTextLike(file, 1000);
     }
 
     /* --------------------------- 批处理会话（§3） --------------------------- */
@@ -1060,6 +1068,11 @@ public class LuceneIndexer implements AutoCloseable {
     /** 提取函数接缝：批处理可注入可控实现替代 IsolatedFileAccess.extract。 */
     interface ExtractFn {
         IsolatedFileAccess.Extraction extract(Path path, int maxChars, int timeoutMs) throws IOException;
+    }
+
+    /** 文本类型探测接缝：重试服务的测试可注入探测失败。 */
+    interface TextProbe {
+        boolean isTextLike(Path path, int timeoutMs) throws IOException;
     }
 
     /** 错误分类事件：sink 不得抛异常、改变返回值或做 I/O。 */

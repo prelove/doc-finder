@@ -74,24 +74,26 @@ public final class ExtractionFailures {
 
     /** 索引轮次中的一次失败；同一版本保留已用的重试次数。 */
     static void record(String path, long size, long mtime, Reason reason) {
-        record(path, size, mtime, reason, 0);
-    }
-
-    /** 后台重试中的一次失败，消耗一次重试机会。 */
-    static void recordRetry(String path, long size, long mtime, Reason reason) {
-        record(path, size, mtime, reason, 1);
-    }
-
-    private static void record(String path, long size, long mtime, Reason reason, int consumed) {
         if (ENTRIES.size() >= MAX_ENTRIES && !ENTRIES.containsKey(path)) return;
         long now = System.currentTimeMillis();
         ENTRIES.compute(path, (key, old) -> {
             boolean same = old != null && old.sameVersion(size, mtime);
             // “未尝试”不能覆盖同一版本已知的真实失败原因和时间。
             if (same && reason == Reason.NOT_ATTEMPTED) return old;
-            int retries = same ? Math.min(MAX_AUTO_RETRIES, old.retries + consumed) : 0;
+            int retries = same ? old.retries : 0;
             return new Entry(key, size, mtime, reason, retries, now, nextRetry(now, retries));
         });
+    }
+
+    /**
+     * 后台重试中的一次失败，消耗一次重试机会。只替换重试开始时的那次登记：其间文件已被
+     * 删除或重新索引时，过期的失败不得重新出现在列表中。
+     */
+    static void recordRetry(Entry attempted, long size, long mtime, Reason reason) {
+        long now = System.currentTimeMillis();
+        int retries = attempted.sameVersion(size, mtime) ? Math.min(MAX_AUTO_RETRIES, attempted.retries + 1) : 0;
+        ENTRIES.replace(attempted.path, attempted, new Entry(attempted.path, size, mtime, reason, retries, now,
+                nextRetry(now, retries)));
     }
 
     private static long nextRetry(long now, int retries) {
