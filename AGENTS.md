@@ -9,7 +9,7 @@ Note: consult `pom.xml` for exact dependency choices and build profiles used by 
 - `mvn clean package` - compiles, runs tests, and produces the shaded JAR via `maven-shade-plugin`.
 - `mvn -Pnative package` - builds a GraalVM native binary (`target/docfinder` or `target/docfinder.exe`) using the `native` profile; requires GraalVM + native-image and Java 21 toolchain.
 - `mvn test` - executes the Maven Surefire phase; runs the full JUnit regression suite.
-- `java -jar target/docfinder-3.0.0.jar` - launches the packaged app; accepts standard JVM flags.
+- `java -jar target/docfinder-3.0.1.jar` - launches the packaged app; accepts standard JVM flags.
 - `run-docfinder.bat` - Windows shortcut that wraps the jar invocation with default paths.
 
 ## Coding Style & Naming Conventions
