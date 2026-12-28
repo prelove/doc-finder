@@ -6,7 +6,7 @@
 
   <groupId>org.abitware.docfinder</groupId>
   <artifactId>docfinder</artifactId>
-  <version>3.0.0</version>
+  <version>3.0.1</version>
   <name>DocFinder</name>
   <description>Local /LAN file name/content search tool</description>
 
