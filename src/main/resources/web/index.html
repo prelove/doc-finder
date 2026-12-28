@@ -4,6 +4,7 @@
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>DocFinder Web</title>
+  <link rel="stylesheet" href="/web/markdown-preview.css"/>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -340,6 +341,7 @@
   </div>
 </div>
 
+<script src="/web/markdown-preview.js"></script>
 <script>
 (function() {
   'use strict';
@@ -675,23 +677,22 @@
       })
       .then(function(result) {
         if (ac.signal.aborted) return;
-        hideLoadingOverlay();
-        previewAbort = null;
-
-        // Apply simple syntax highlighting
-        textContent.innerHTML = applySyntaxHighlighting(result.text, ext);
-        textViewer.style.display = 'block';
-        previewPlaceholder.style.display = 'none';
-
-        // Show truncation notice if needed
-        if (result.truncated) {
-          var notice = document.createElement('div');
-          notice.style.cssText = 'padding:8px 12px;margin-top:8px;background:var(--bg3);color:var(--text3);font-size:0.75rem;text-align:center;border-radius:4px;';
-          notice.textContent = '⚠ File truncated at 512 KB for preview. Open in new tab to view full content.';
-          textViewer.appendChild(notice);
+        if (window.DocFinderMarkdown && DocFinderMarkdown.isMarkdown(ext)) {
+          return DocFinderMarkdown.render(previewContainer, result.text, {
+            path: filePath,
+            notice: result.truncated ? '⚠ File truncated at 512 KB for preview. Download it to view the full content.' : '',
+            cancelled: function() { return ac.signal.aborted; }
+          }).then(function() {
+            if (ac.signal.aborted) return;
+            hideLoadingOverlay();
+            previewAbort = null;
+            previewContainer.style.display = '';
+          }, function(err) {
+            console.warn('Markdown renderer unavailable, showing plain text:', err);
+            if (!ac.signal.aborted) showPlainText(result);
+          });
         }
-
-        console.log('Text preview loaded successfully:', fileName, '(charset:', result.charset + ')');
+        showPlainText(result);
       })
       .catch(function(err) {
         if (err && err.name === 'AbortError') return;
@@ -700,6 +701,26 @@
         previewAbort = null;
         showErrorMessage(err, fileName);
       });
+
+    function showPlainText(result) {
+      hideLoadingOverlay();
+      previewAbort = null;
+
+      // Apply simple syntax highlighting
+      textContent.innerHTML = applySyntaxHighlighting(result.text, ext);
+      textViewer.style.display = 'block';
+      previewPlaceholder.style.display = 'none';
+
+      // Show truncation notice if needed
+      if (result.truncated) {
+        var notice = document.createElement('div');
+        notice.style.cssText = 'padding:8px 12px;margin-top:8px;background:var(--bg3);color:var(--text3);font-size:0.75rem;text-align:center;border-radius:4px;';
+        notice.textContent = '⚠ File truncated at 512 KB for preview. Open in new tab to view full content.';
+        textViewer.appendChild(notice);
+      }
+
+      console.log('Text preview loaded successfully:', fileName, '(charset:', result.charset + ')');
+    }
   }
 
   // Simple syntax highlighting (basic patterns)

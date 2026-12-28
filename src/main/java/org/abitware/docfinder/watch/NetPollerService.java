@@ -28,6 +28,10 @@ public class NetPollerService implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(NetPollerService.class);
     private static final int MAX_SCAN_THREADS = 4;
     private static final int WRITE_BATCH_SIZE = 16;
+    /** 对账可跳过的读取失败上限；超过说明来源整体异常，放弃本轮。 */
+    static final int MAX_SKIPPED_PATHS = 1000;
+    /** 连续这么多个文件都无法准备时，视为来源或辅助进程整体不可用。 */
+    static final int MAX_CONSECUTIVE_PREPARE_FAILURES = 50;
     private final Path indexDir;
     private final IndexSettings settings;
     private final List<Path> roots;
@@ -82,6 +86,8 @@ public class NetPollerService implements AutoCloseable {
         public boolean successful;
         public boolean cancelled;
         public long failedRoots;
+        /** 对账中因读取失败而跳过的路径数；其余变化已写入。 */
+        public long skippedPaths;
         public long scannedFiles;
         public long created;
         public long modified;
@@ -91,6 +97,13 @@ public class NetPollerService implements AutoCloseable {
     static class RootStats {
         long scannedFiles, created, modified, deleted;
         boolean complete;
+        /** 对账时读不到的路径：不更新，也不推断其自身或子项已删除。 */
+        final Set<Path> unreadable = new HashSet<>();
+        /** 目标不存在的链接：与全量索引一样跳过，不算失败，但目标可能只是离线，不推断删除。 */
+        final Set<Path> brokenLinks = new HashSet<>();
+        int consecutivePrepareFailures;
+        /** 仅在其余变化全部写入后才赋值，区别于整轮失败。 */
+        long skippedPaths;
     }
 
     public void start(int minutes) {
@@ -125,8 +138,14 @@ public class NetPollerService implements AutoCloseable {
     }
     public void pollNow() { pollBlocking(roots, false); }
 
-    /** Live overflow reconciliation compares the complete source with the actual indexed root. */
-    boolean reconcile(Path root) { return pollBlocking(Collections.singletonList(root), true).successful; }
+    enum ReconcileResult { COMPLETE, PARTIAL, FAILED }
+
+    /** Live reconciliation compares the source with the actual indexed root; PARTIAL means some paths were unreadable. */
+    ReconcileResult reconcile(Path root) {
+        PollStats stats = pollBlocking(Collections.singletonList(root), true);
+        if (stats.successful) return ReconcileResult.COMPLETE;
+        return !stats.cancelled && stats.skippedPaths > 0 ? ReconcileResult.PARTIAL : ReconcileResult.FAILED;
+    }
 
     private PollStats pollBlocking(List<Path> selectedRoots, boolean indexedBaseline) {
         Round round;
@@ -195,6 +214,7 @@ public class NetPollerService implements AutoCloseable {
                     stats.created += result.created;
                     stats.modified += result.modified;
                     stats.deleted += result.deleted;
+                    stats.skippedPaths += result.skippedPaths;
                     if (!result.complete) stats.failedRoots++;
                 } catch (InterruptedException e) {
                     cancelRound(round);
@@ -231,23 +251,43 @@ public class NetPollerService implements AutoCloseable {
                     record(path, attrs); return FileVisitResult.CONTINUE;
                 }
                 @Override public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) throws IOException {
-                    if (LuceneIndexer.shouldIndexPath(path, indexDir, settings)) record(path, attrs);
+                    if (!LuceneIndexer.shouldIndexPath(path, indexDir, settings)) return FileVisitResult.CONTINUE;
+                    // FOLLOW_LINKS 下仍得到链接自身的属性，说明目标无法访问。
+                    if (path.equals(root) && attrs.isSymbolicLink()) throw new NoSuchFileException(path.toString(), null, "source link target is unavailable");
+                    if (round.indexedBaseline && attrs.isSymbolicLink()) stats.brokenLinks.add(Paths.get(Utils.normalizeForIndex(path)));
+                    else record(path, attrs);
                     return FileVisitResult.CONTINUE;
                 }
                 @Override public FileVisitResult visitFileFailed(Path path, IOException failure) throws IOException {
                     // Following links can hit a link cycle — skip it instead of
                     // failing the whole root scan.
                     if (failure instanceof FileSystemLoopException) return FileVisitResult.CONTINUE;
-                    throw failure == null ? new IOException("Cannot read " + path) : failure;
+                    // 遍历器先打开目录再回调 preVisitDirectory，无权限的排除目录
+                    // （如 System Volume Information）会直接到这里，仍应按排除处理。
+                    if (!path.equals(root) && !LuceneIndexer.shouldIndexPath(path, indexDir, settings)) return FileVisitResult.CONTINUE;
+                    IOException cause = failure == null ? new IOException("Cannot read " + path) : failure;
+                    if (path.equals(root)) throw cause;
+                    skipUnreadable(path, cause, round, stats);
+                    return FileVisitResult.CONTINUE;
                 }
                 @Override public FileVisitResult postVisitDirectory(Path path, IOException failure) throws IOException {
-                    if (failure != null) throw failure;
+                    if (failure != null) {
+                        if (path.equals(root)) throw failure;
+                        skipUnreadable(path, failure, round, stats);
+                    }
                     requireValid(round); return FileVisitResult.CONTINUE;
                 }
             });
             try (SnapshotStore.Staged snapshot = builder.finish()) {
                 try (SnapshotStore.Cursor current = snapshot.cursor()) { mergeAndApply(old, current, round, stats, scanStartedAt); }
                 old.close();
+                if (!stats.unreadable.isEmpty()) {
+                    // 不发布不完整的快照；对账基线来自索引，下次仍会比较这些路径。
+                    stats.skippedPaths = stats.unreadable.size();
+                    log.warn("Reconciled {} except {} unreadable path(s), e.g. {}", root, stats.unreadable.size(),
+                            stats.unreadable.iterator().next());
+                    return stats;
+                }
                 // stop/cancel and publication share this lock; no skipped apply can publish a baseline.
                 // 快照 publish 是原子移动文件的磁盘 I/O，不能移到锁外，也正是
                 // 本域必须换 ReentrantLock 而非保留 monitor 的原因。
@@ -264,6 +304,38 @@ public class NetPollerService implements AutoCloseable {
             log.warn("Poll root {} incomplete; previous baseline retained: {}", root, e.toString());
         }
         return stats;
+    }
+
+    /** 网络轮询保持严格语义：任何读取失败都使整轮失败并保留旧基线。 */
+    private void skipUnreadable(Path path, IOException failure, Round round, RootStats stats) throws IOException {
+        if (!round.indexedBaseline || failure instanceof InterruptedIOException) throw failure;
+        requireValid(round);
+        if (stats.unreadable.size() >= MAX_SKIPPED_PATHS) {
+            throw new IOException("Too many unreadable paths, last: " + path, failure);
+        }
+        stats.unreadable.add(Paths.get(Utils.normalizeForIndex(path)));
+        log.debug("Reconcile skipped unreadable path {}: {}", path, failure.toString());
+    }
+
+    private static boolean underUnreadable(Path path, RootStats stats) {
+        if (stats.unreadable.isEmpty() && stats.brokenLinks.isEmpty()) return false;
+        for (Path current = path; current != null; current = current.getParent()) {
+            if (stats.unreadable.contains(current) || stats.brokenLinks.contains(current)) return true;
+        }
+        return false;
+    }
+
+    /** 返回 null 表示该文件暂时无法准备，已登记跳过。 */
+    private Change prepareChange(Path path, int kind, Round round, RootStats stats, long scanStartedAt) throws IOException {
+        try {
+            Change change = new Change(path, LuceneIndexer.prepareUpsert(path, indexDir, settings), kind, scanStartedAt);
+            stats.consecutivePrepareFailures = 0;
+            return change;
+        } catch (IOException e) {
+            if (++stats.consecutivePrepareFailures >= MAX_CONSECUTIVE_PREPARE_FAILURES) throw e;
+            skipUnreadable(path, e, round, stats);
+            return null;
+        }
     }
 
     private SnapshotStore.Cursor indexedSnapshot(Path root) throws IOException {
@@ -296,16 +368,22 @@ public class NetPollerService implements AutoCloseable {
             requireValid(round);
             int order = before == null ? 1 : after == null ? -1 : before.path.compareTo(after.path);
             if (order < 0) {
-                changes.add(new Change(Paths.get(before.path), null, -1, scanStartedAt)); before = old.next();
+                Path path = Paths.get(before.path);
+                if (!underUnreadable(path, stats)) changes.add(new Change(path, null, -1, scanStartedAt));
+                before = old.next();
             } else if (order > 0) {
                 Path path = Paths.get(after.path);
-                changes.add(new Change(path, LuceneIndexer.prepareUpsert(path, indexDir, settings), 1, scanStartedAt)); after = current.next();
+                Change change = prepareChange(path, 1, round, stats, scanStartedAt);
+                // 基线就是索引本身时，不入索引的类型（.exe/.dll）没有可删除的文档。
+                if (change != null && (change.prepared != null || !round.indexedBaseline)) changes.add(change);
+                after = current.next();
             } else {
                 Path path = Paths.get(after.path);
                 SnapshotStore.Entry a = before.entry, b = after.entry;
                 if (a.size != b.size || a.mtime != b.mtime || a.directory != b.directory
                         || !b.directory && LuceneIndexer.contentRetryDue(path, b.size, b.mtime)) {
-                    changes.add(new Change(path, LuceneIndexer.prepareUpsert(path, indexDir, settings), 0, scanStartedAt));
+                    Change change = prepareChange(path, 0, round, stats, scanStartedAt);
+                    if (change != null) changes.add(change);
                 }
                 before = old.next(); after = current.next();
             }

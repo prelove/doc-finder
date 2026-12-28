@@ -104,7 +104,7 @@ _Local file name & content search. Fast, read‑only, and multilingual._
 
 首次查询或辅助进程空闲回收后的首次查询可能需要等待辅助 JVM 启动（最多约 5 秒，后台执行）；该等待与实际文件检查时限分开，不会仅因启动较慢就把健康来源标成离线。
 
-本地监控启动时会补一次索引对账，目录整体迁入也会补扫已有文件。网络轮询只有完整扫描且写入成功后才替换快照；来源离线、扫描失败或较新写入与旧删除冲突时保留原快照等待重试。正文解析失败时仍可按名称定位，正文在后续索引轮次按重试策略补齐，不代表正文已完整可搜。
+本地监控启动时会在后台补一次索引对账，把软件关闭期间新增、修改和删除的文件补上；目录整体迁入也会补扫已有文件。对账时读不到的文件夹或文件（例如没有权限）会被跳过，其余变化照常写入，被跳过部分的已有索引保留；之后每隔 5 分钟至 1 小时重试一次，来源整体不可用时每隔 10 秒至 10 分钟重试。跳过的数量和示例路径可在 **Help → View Log** 中查看。网络轮询只有完整扫描且写入成功后才替换快照；来源离线、扫描失败或较新写入与旧删除冲突时保留原快照等待重试。正文解析失败时仍可按名称定位，正文在后续索引轮次按重试策略补齐，不代表正文已完整可搜。
 
 ---
 
@@ -136,6 +136,7 @@ Web 界面功能与桌面应用基本一致，支持搜索、过滤、预览等�
 ### 9.2) 当前预览能力
 
 - PDF使用浏览器内置查看器；文本/代码使用文本预览；图片直接显示。
+- Markdown（`.md`/`.markdown`）按排版显示，并渲染其中的 mermaid 图；点 **Show source** 可切换到原文。渲染组件已内置，离线可用。某张图语法有误时，该位置显示错误说明和图的源码，不影响其他内容。文档引用的相对路径图片只有位于所选来源内才会显示；分享页只提供被分享的文件本身，不显示这类图片。
 - Office、归档、CAD等页面不支持渲染的格式提供下载回退；Tika可提取正文不等于能渲染原始版式。
 - 当前代码没有JitViewer/kkFileView切换、对应服务器菜单或viewer配置API，无需安装额外预览服务。
 
@@ -217,6 +218,7 @@ _Enjoy lightning‑fast local search!_
 
 - Use **Help → View Log** to open a live, auto-scrolling log viewer.
 - Viewer defaults to **tail -f 1000 lines** for readability/performance.
+- New lines are appended as they are written. Scroll up, click or select text to hold the view while new lines keep arriving below; scroll back to the bottom or tick **Auto-scroll** to follow again.
 - Use **Show More (+1000)** to load more history and **Reset Tail** to return to 1000.
 - Use **Clear** to clear current viewer text quickly (does not delete the log file).
 - Log file path: `./.docfinder/logs/docfinder.log`.

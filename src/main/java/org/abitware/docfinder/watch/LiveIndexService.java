@@ -24,6 +24,12 @@ public class LiveIndexService implements AutoCloseable {
     private static final int WRITE_BATCH_SIZE = 16;
     private static final long FLUSH_INTERVAL_MS = 700L;
     private static final int MAX_PENDING_CHANGES = 50_000;
+    /** 整轮失败后的重试间隔：10 秒起逐次加倍，最长 10 分钟。 */
+    private static final long FAILED_RETRY_MS = 10_000L;
+    private static final long FAILED_RETRY_MAX_MS = 10 * 60_000L;
+    /** 仅个别路径读不到时的重试间隔：5 分钟起逐次加倍，最长 1 小时。 */
+    private static final long PARTIAL_RETRY_MS = 5 * 60_000L;
+    private static final long PARTIAL_RETRY_MAX_MS = 60 * 60_000L;
     private enum ChangeType { CREATE, MODIFY, DELETE }
 
     private final Path indexDir;
@@ -39,6 +45,9 @@ public class LiveIndexService implements AutoCloseable {
     private final ReentrantLock lifecycleLock = new ReentrantLock();
     private final LinkedHashMap<Path, ChangeType> pendingChanges = new LinkedHashMap<>();
     private final Set<Path> reconcileRoots = new LinkedHashSet<>();
+    // 以下两表同属 pendingLock：未到时间的来源留在 reconcileRoots 中等待。
+    private final Map<Path, Long> reconcileNotBefore = new HashMap<>();
+    private final Map<Path, Integer> reconcileFailures = new HashMap<>();
     private final AtomicBoolean drainActive = new AtomicBoolean();
     private volatile boolean closed;
     private long generation;
@@ -107,6 +116,8 @@ public class LiveIndexService implements AutoCloseable {
     }
     private void markReconcileLocked(Path path) {
         for (Path root : roots) if (root != null && path.toAbsolutePath().normalize().startsWith(root.toAbsolutePath().normalize())) {
+            // 新事件说明有新的变化，不必等到退避结束。
+            reconcileNotBefore.remove(root);
             if (reconcileRoots.add(root)) log.warn("Watch source {} requires reconciliation; retry remains pending until successful", root);
             return;
         }
@@ -142,15 +153,7 @@ public class LiveIndexService implements AutoCloseable {
                 Path reconcile = pollReconcileRoot();
                 Map<Path, ChangeType> batch = takeBatch(MAX_BATCH_SIZE);
                 if (reconcile == null && batch.isEmpty()) return;
-                if (reconcile != null && !reconciler.reconcile(reconcile)) {
-                    pendingLock.lock();
-                    try {
-                        if (!closed) reconcileRoots.add(reconcile);
-                    } finally {
-                        pendingLock.unlock();
-                    }
-                    retryLater = true;
-                }
+                if (reconcile != null) finishReconcile(reconcile, reconciler.reconcile(reconcile));
                 if (!applyBatch(batch, token)) {
                     restore(batch);
                     retryLater = true;
@@ -162,11 +165,43 @@ public class LiveIndexService implements AutoCloseable {
             drainActive.set(false);
             pendingLock.lock();
             try {
-                if (!retryLater && !closed && (!pendingChanges.isEmpty() || !reconcileRoots.isEmpty())) flushPending();
+                if (!retryLater && !closed && (!pendingChanges.isEmpty() || dueReconcileRootLocked() != null)) flushPending();
             } finally {
                 pendingLock.unlock();
             }
         }
+    }
+    static long reconcileRetryDelayMs(boolean partial, int failures) {
+        long base = partial ? PARTIAL_RETRY_MS : FAILED_RETRY_MS;
+        long max = partial ? PARTIAL_RETRY_MAX_MS : FAILED_RETRY_MAX_MS;
+        return Math.min(max, base << Math.min(Math.max(failures - 1, 0), 10));
+    }
+    /** 未完成的对账按退避间隔重试，避免每次 flush 都重扫整个来源。 */
+    private void finishReconcile(Path root, NetPollerService.ReconcileResult result) {
+        pendingLock.lock();
+        try {
+            if (closed) return;
+            if (result == NetPollerService.ReconcileResult.COMPLETE) {
+                reconcileFailures.remove(root);
+                return;
+            }
+            int failures = reconcileFailures.merge(root, 1, Integer::sum);
+            // 对账期间又有新事件时 add 返回 false，保持立即重试。
+            if (reconcileRoots.add(root)) {
+                long delay = reconcileRetryDelayMs(result == NetPollerService.ReconcileResult.PARTIAL, failures);
+                reconcileNotBefore.put(root, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay));
+                log.info("Reconciliation of {} is {}; next attempt in {} s", root, result, delay / 1000);
+            }
+        } finally {
+            pendingLock.unlock();
+        }
+    }
+    private Path dueReconcileRootLocked() {
+        for (Path root : reconcileRoots) {
+            Long notBefore = reconcileNotBefore.get(root);
+            if (notBefore == null || System.nanoTime() - notBefore >= 0) return root;
+        }
+        return null;
     }
     private boolean valid(long token) {
         lifecycleLock.lock();
@@ -287,9 +322,9 @@ public class LiveIndexService implements AutoCloseable {
     private Path pollReconcileRoot() {
         pendingLock.lock();
         try {
-            Iterator<Path> iterator = reconcileRoots.iterator();
-            if (!iterator.hasNext()) return null;
-            Path root = iterator.next(); iterator.remove(); return root;
+            Path root = dueReconcileRootLocked();
+            if (root != null) { reconcileRoots.remove(root); reconcileNotBefore.remove(root); }
+            return root;
         } finally {
             pendingLock.unlock();
         }
@@ -344,7 +379,7 @@ public class LiveIndexService implements AutoCloseable {
         flusher.shutdownNow();
         pendingLock.lock();
         try {
-            pendingChanges.clear(); reconcileRoots.clear();
+            pendingChanges.clear(); reconcileRoots.clear(); reconcileNotBefore.clear(); reconcileFailures.clear();
         } finally {
             pendingLock.unlock();
         }
