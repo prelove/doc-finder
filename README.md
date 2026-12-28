@@ -162,6 +162,7 @@ DocFinder is a desktop utility that lets you search **file names and file conten
 - **Self-contained preview system** for viewing files directly in the browser:
   - **PDF files**: Native browser PDF viewer (via iframe)
   - **Text/Code files**: 50+ formats with syntax highlighting (txt, log, md, json, xml, yaml, py, js, java, go, rs, c, cpp, sh, etc.)
+  - **Markdown**: Rendered with Mermaid diagrams, plus a source view
   - **Images**: JPG, PNG, GIF, BMP, SVG, WebP, ICO
   - **Charset detection**: Automatic detection for UTF-8, GBK, windows-1252, UTF-16
   - **File size limits**: 512KB preview limit for text files

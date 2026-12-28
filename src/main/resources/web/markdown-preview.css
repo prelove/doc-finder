@@ -1,0 +1,29 @@
+/* Rendered Markdown; colors come from the theme variables of the hosting page. */
+.md-view { background: var(--bg2); color: var(--text); min-height: 100%; padding: 12px 20px 32px; font-size: 0.92rem; line-height: 1.65; overflow-wrap: break-word; }
+.md-view .md-toolbar { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.md-view .md-toolbar button { padding: 3px 10px; border: none; border-radius: 4px; background: var(--btn-sec); color: var(--text); font-size: 0.76rem; cursor: pointer; }
+.md-view .md-toolbar button:hover { background: var(--btn-sec2); }
+.md-view .md-notice { padding: 8px 12px; margin: 8px 0; border-radius: 4px; background: var(--bg3); color: var(--text2); font-size: 0.78rem; }
+.md-view .md-body { max-width: 980px; margin: 0 auto; }
+.md-view h1, .md-view h2, .md-view h3, .md-view h4, .md-view h5, .md-view h6 { margin: 1.3em 0 0.5em; line-height: 1.3; font-weight: 600; }
+.md-view h1 { font-size: 1.7em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
+.md-view h2 { font-size: 1.4em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
+.md-view h3 { font-size: 1.18em; }
+.md-view p, .md-view ul, .md-view ol, .md-view blockquote, .md-view table, .md-view pre, .md-view details { margin: 0 0 0.9em; }
+.md-view ul, .md-view ol { padding-left: 1.8em; }
+.md-view li > ul, .md-view li > ol { margin-bottom: 0; }
+.md-view a { color: var(--accent2); }
+.md-view blockquote { padding: 0 1em; border-left: 4px solid var(--border); color: var(--text2); }
+.md-view hr { margin: 1.4em 0; border: none; border-top: 1px solid var(--border); }
+.md-view table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.md-view th, .md-view td { padding: 5px 12px; border: 1px solid var(--border); }
+.md-view th { background: var(--bg3); }
+.md-view .md-body img { display: inline-block; max-width: 100%; height: auto; margin: 0; }
+.md-view code { padding: 0.15em 0.35em; border-radius: 4px; background: var(--bg3); font-family: 'Cascadia Code','Consolas','Fira Mono','Monaco',monospace; font-size: 0.87em; }
+.md-view pre { padding: 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--pre-bg); color: var(--text-pre); overflow-x: auto; white-space: pre; font-family: 'Cascadia Code','Consolas','Fira Mono','Monaco',monospace; font-size: 0.82rem; line-height: 1.5; }
+.md-view pre code { padding: 0; background: none; font-size: inherit; }
+.md-view .md-source { white-space: pre-wrap; word-break: break-word; }
+.md-view .md-diagram { margin: 0 0 1em; overflow-x: auto; text-align: center; }
+.md-view .md-diagram svg { max-width: 100%; height: auto; }
+.md-view .md-diagram-error { text-align: left; }
+.md-view .md-diagram-error .md-notice { border-left: 3px solid #f59e0b; white-space: pre-wrap; font-family: monospace; }

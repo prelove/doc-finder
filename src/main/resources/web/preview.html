@@ -4,6 +4,7 @@
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>DocFinder Preview</title>
+  <link rel="stylesheet" href="/web/markdown-preview.css"/>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -120,6 +121,7 @@
   <div id="previewPane"></div>
 </div>
 
+<script src="/web/markdown-preview.js"></script>
 <script>
 (function() {
   'use strict';
@@ -453,26 +455,39 @@
         });
       })
       .then(function(result) {
-        var escapedText = escapeHtml(result.text);
-        var highlightedText = applySyntaxHighlighting(escapedText, ext);
-
-        hideLoading();
-        previewPane.classList.add('text-mode');
-        previewPane.innerHTML = '<pre>' + highlightedText + '</pre>';
-
-        if (result.truncated) {
-          var notice = document.createElement('div');
-          notice.style.cssText = 'padding:12px;background:var(--bg3);color:var(--text3);font-size:0.8rem;text-align:center;border-top:1px solid var(--border)';
-          notice.textContent = '⚠ File truncated at ' + TEXT_MAX_BYTES + ' bytes for preview';
-          previewPane.appendChild(notice);
+        if (window.DocFinderMarkdown && DocFinderMarkdown.isMarkdown(ext)) {
+          return DocFinderMarkdown.render(previewPane, result.text, {
+            path: filePath,
+            notice: result.truncated ? '⚠ File truncated at ' + TEXT_MAX_BYTES + ' bytes for preview' : ''
+          }).then(hideLoading, function(err) {
+            console.warn('Markdown renderer unavailable, showing plain text:', err);
+            showPlainText(result);
+          });
         }
-
-        console.log('Text preview loaded:', fileName, '(charset:', result.charset + ')');
+        showPlainText(result);
       })
       .catch(function(err) {
         if (err.name === 'AbortError') return;
         showErrorMessage(err, fileName);
       });
+
+    function showPlainText(result) {
+      var escapedText = escapeHtml(result.text);
+      var highlightedText = applySyntaxHighlighting(escapedText, ext);
+
+      hideLoading();
+      previewPane.classList.add('text-mode');
+      previewPane.innerHTML = '<pre>' + highlightedText + '</pre>';
+
+      if (result.truncated) {
+        var notice = document.createElement('div');
+        notice.style.cssText = 'padding:12px;background:var(--bg3);color:var(--text3);font-size:0.8rem;text-align:center;border-top:1px solid var(--border)';
+        notice.textContent = '⚠ File truncated at ' + TEXT_MAX_BYTES + ' bytes for preview';
+        previewPane.appendChild(notice);
+      }
+
+      console.log('Text preview loaded:', fileName, '(charset:', result.charset + ')');
+    }
   }
 
   function loadImagePreview(filePath, fileName) {
