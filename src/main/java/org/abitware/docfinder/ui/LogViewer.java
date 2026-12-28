@@ -45,6 +45,8 @@ public class LogViewer extends JFrame {
     private volatile boolean readingSuspended;
     private boolean loaded;
     private boolean following = true;
+    /** 程序自己改动文本或滚动时为 true，此时的滚动和光标事件不是用户操作。 */
+    private boolean adjusting;
     private int newLines;
     private int lastMaximum;
     private int lastExtent;
@@ -65,9 +67,18 @@ public class LogViewer extends JFrame {
         logArea.setEditable(false);
         logArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         // 追加内容时光标不动，否则选区会丢失、画面会跳走。
-        ((DefaultCaret) logArea.getCaret()).setUpdatePolicy(DefaultCaret.NEVER_UPDATE);
+        DefaultCaret caret = new DefaultCaret() {
+            @Override
+            protected void adjustVisibility(Rectangle bounds) {
+                // 该调用是延后执行的，跟随时可能指向已过时的位置。
+                if (!following) super.adjustVisibility(bounds);
+            }
+        };
+        caret.setUpdatePolicy(DefaultCaret.NEVER_UPDATE);
+        logArea.setCaret(caret);
         logArea.addCaretListener(e -> {
-            if (e.getDot() != e.getMark()) setFollowing(false);
+            boolean atEnd = e.getDot() == e.getMark() && e.getDot() == logArea.getDocument().getLength();
+            if (!adjusting && !atEnd) setFollowing(false);
         });
         logArea.addMouseListener(new MouseAdapter() {
             @Override
@@ -92,7 +103,7 @@ public class LogViewer extends JFrame {
         JButton clear = new JButton("Clear");
         clear.setToolTipText("Clear current viewer text (does not delete log file)");
         clear.addActionListener(e -> {
-            logArea.setText("");
+            adjust(() -> logArea.setText(""));
             setFollowing(true);
         });
 
@@ -181,15 +192,16 @@ public class LogViewer extends JFrame {
 
     private void show(LogTailer.Chunk chunk) {
         if (chunk.isEmpty()) return;
-        if (chunk.reset()) {
-            logArea.setText(chunk.text());
-        } else {
-            logArea.append(chunk.text());
+        adjust(() -> {
+            if (chunk.reset()) logArea.setText(chunk.text());
+            else logArea.append(chunk.text());
+            scroll.validate();
+        });
+        if (!chunk.reset()) {
             if (!following) newLines += (int) chunk.text().chars().filter(c -> c == '\n').count();
         }
         if (following) {
-            trim();
-            scrollToBottom();
+            trimAndScrollToBottom();
         } else {
             readingSuspended = lineCount() > tailLines + MAX_PAUSED_LINES;
         }
@@ -203,10 +215,12 @@ public class LogViewer extends JFrame {
         int left = scroll.getHorizontalScrollBar().getValue();
         // 先离开跟随状态，用户点这个按钮是为了看历史。
         setFollowing(false);
-        logArea.setText(text);
-        scroll.validate();
-        vertical.setValue(vertical.getMaximum() - fromBottom);
-        scroll.getHorizontalScrollBar().setValue(left);
+        adjust(() -> {
+            logArea.setText(text);
+            scroll.validate();
+            vertical.setValue(vertical.getMaximum() - fromBottom);
+            scroll.getHorizontalScrollBar().setValue(left);
+        });
     }
 
     private void showError(String message) {
@@ -222,9 +236,8 @@ public class LogViewer extends JFrame {
             if (follow) {
                 readingSuspended = false;
                 // 清除选区，避免随后裁剪旧行时选区指向别的文字。
-                logArea.setCaretPosition(logArea.getDocument().getLength());
-                trim();
-                scrollToBottom();
+                adjust(() -> logArea.setCaretPosition(logArea.getDocument().getLength()));
+                trimAndScrollToBottom();
             }
         }
         updateStatus();
@@ -235,9 +248,10 @@ public class LogViewer extends JFrame {
         boolean resized = vertical.getMaximum() != lastMaximum || vertical.getExtent() != lastExtent;
         lastMaximum = vertical.getMaximum();
         lastExtent = vertical.getExtent();
+        if (adjusting) return;
         if (resized) {
             if (following) SwingUtilities.invokeLater(() -> {
-                if (following) scrollToBottom();
+                if (following) trimAndScrollToBottom();
             });
             return;
         }
@@ -249,9 +263,22 @@ public class LogViewer extends JFrame {
         }
     }
 
-    private void scrollToBottom() {
-        scroll.validate();
-        vertical.setValue(vertical.getMaximum());
+    private void trimAndScrollToBottom() {
+        adjust(() -> {
+            trim();
+            scroll.validate();
+            vertical.setValue(vertical.getMaximum());
+        });
+    }
+
+    private void adjust(Runnable change) {
+        boolean outer = adjusting;
+        adjusting = true;
+        try {
+            change.run();
+        } finally {
+            adjusting = outer;
+        }
     }
 
     private void trim() {

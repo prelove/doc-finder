@@ -7,6 +7,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.MouseEvent;
+import java.awt.event.MouseWheelEvent;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -77,6 +79,25 @@ class LogViewerTest {
     }
 
     @Test
+    void shouldFollowAgainAfterWheelingToBottom() throws Exception {
+        onUi(() -> { wheel(-5); return null; });
+        assertFalse(onUi(autoScroll::isSelected));
+        write(200);
+        awaitLine("line 3199");
+        // 恢复跟随时会裁掉旧行，由此产生的滚动不能又被当成用户滚动。
+        onUi(() -> {
+            for (int i = 0; i < 500 && !atBottom(); i++) wheel(1);
+            return null;
+        });
+        onUi(() -> null);
+        assertTrue(onUi(autoScroll::isSelected));
+        write(10);
+        awaitLine("line 3209");
+        assertTrue(onUi(this::atBottom));
+        assertTrue(onUi(area::getText).startsWith("line 2210 "));
+    }
+
+    @Test
     void shouldKeepSelectionWhileLinesArrive() throws Exception {
         String selected = onUi(() -> {
             int start = area.getText().indexOf("line 2990 ");
@@ -123,6 +144,11 @@ class LogViewerTest {
             assertTrue(System.nanoTime() < deadline, "timed out");
             Thread.sleep(50);
         }
+    }
+
+    private void wheel(int notches) {
+        scroll.dispatchEvent(new MouseWheelEvent(scroll, MouseEvent.MOUSE_WHEEL, System.currentTimeMillis(), 0,
+                100, 100, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 3, notches));
     }
 
     private boolean atBottom() {
