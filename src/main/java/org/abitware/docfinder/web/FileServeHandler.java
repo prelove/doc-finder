@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 
 import java.io.*;
+import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -18,11 +19,17 @@ import java.util.Map;
  * callers from outside the local machine can only reach it if the admin
  * configured the server to bind to a non-loopback address.
  *
- * <p>Security: path-traversal sequences ("{@code ..}") are rejected; the
- * resolved path must be absolute. Binary/large files are served without
+ * <p>Security: only files inside the configured index sources are served, see
+ * {@link WebFileAccess}. Binary/large files are served without
  * truncation so the viewer can render them correctly.
  */
 class FileServeHandler implements HttpHandler {
+
+    private final WebFileAccess access;
+
+    FileServeHandler(WebFileAccess access) {
+        this.access = access;
+    }
 
     @Override
     public void handle(HttpExchange exchange) throws IOException {
@@ -32,30 +39,15 @@ class FileServeHandler implements HttpHandler {
         }
 
         Map<String, String> params = SearchHandler.parseQuery(exchange.getRequestURI());
-        String pathStr = params.get("path");
-        if (pathStr == null || pathStr.trim().isEmpty()) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Missing 'path' parameter\"}");
-            return;
-        }
-        if (pathStr.contains("..")) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Invalid path\"}");
-            return;
-        }
-
-        Path filePath;
+        WebFileAccess.Resolved file;
         try {
-            filePath = Paths.get(pathStr).toAbsolutePath().normalize();
-        } catch (Exception e) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Invalid path\"}");
+            file = access.resolveFile(params.get("path"));
+        } catch (WebFileAccess.DeniedException denied) {
+            denied.send(exchange);
             return;
         }
 
-        if (!Files.exists(filePath) || Files.isDirectory(filePath)) {
-            SearchHandler.sendJson(exchange, 404, "{\"error\":\"File not found\"}");
-            return;
-        }
-
-        serveFile(exchange, filePath, null);
+        serveFile(exchange, file.real(), null, file.name());
     }
 
     /**
@@ -63,7 +55,13 @@ class FileServeHandler implements HttpHandler {
      * Content-Disposition header.
      */
     static void serveFile(HttpExchange exchange, Path filePath, String downloadName) throws IOException {
-        String mime = guessMime(filePath.getFileName().toString());
+        serveFile(exchange, filePath, downloadName, filePath.getFileName().toString());
+    }
+
+    /** {@code typeName} decides the MIME type; it differs from the file read when the request named a link. */
+    static void serveFile(HttpExchange exchange, Path filePath, String downloadName, String typeName)
+            throws IOException {
+        String mime = guessMime(typeName);
         long size = Files.size(filePath);
 
         boolean textContent = mime.startsWith("text/");
@@ -81,7 +79,7 @@ class FileServeHandler implements HttpHandler {
         exchange.getResponseHeaders().add("Content-Type", mime);
         if (downloadName != null) {
             exchange.getResponseHeaders().add("Content-Disposition",
-                    "attachment; filename=\"" + downloadName.replace("\"", "'") + "\"");
+                    contentDisposition("attachment", downloadName));
         }
         exchange.getResponseHeaders().add("Cache-Control", "no-cache");
         exchange.sendResponseHeaders(200, textContent ? 0 : size);
@@ -107,6 +105,19 @@ class FileServeHandler implements HttpHandler {
             int n;
             while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
         }
+    }
+
+    /**
+     * 响应头只能是 ASCII：较新的 JDK 遇到中文文件名会直接断开连接。
+     * 非 ASCII 名称按 RFC 6266 用 filename* 传递，filename 仅作旧客户端回退。
+     */
+    static String contentDisposition(String type, String name) {
+        String ascii = name.replace("\"", "'").replaceAll("[^\\x20-\\x7E]", "_");
+        String value = type + "; filename=\"" + ascii + "\"";
+        if (name.chars().allMatch(c -> c >= 0x20 && c <= 0x7E)) return value;
+        String encoded = URLEncoder.encode(name, StandardCharsets.UTF_8)
+                .replace("+", "%20").replace("*", "%2A");
+        return value + "; filename*=UTF-8''" + encoded;
     }
 
     /** Very small MIME-type table; covers the formats jit-viewer supports. */

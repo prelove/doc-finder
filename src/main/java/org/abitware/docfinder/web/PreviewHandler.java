@@ -10,7 +10,6 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.Map;
 
@@ -19,13 +18,18 @@ import java.util.Map;
  * 查询参数:
  *   path – 文件的绝对路径（必填）
  *
- * 安全说明: 仅允许读取路径以 '/' 开头的有效绝对路径，且文件必须存在。
- * 服务默认绑定 localhost，因此不对外暴露；路径遍历防护仍然是必要的。
+ * 安全说明: 仅允许读取已配置索引来源之内的路径，见 {@link WebFileAccess}。
  */
 class PreviewHandler implements HttpHandler {
 
     /** 预览返回的最大字节数 */
     private static final int MAX_PREVIEW_BYTES = 8 * 1024;
+
+    private final WebFileAccess access;
+
+    PreviewHandler(WebFileAccess access) {
+        this.access = access;
+    }
 
     @Override
     public void handle(HttpExchange exchange) throws IOException {
@@ -35,33 +39,19 @@ class PreviewHandler implements HttpHandler {
         }
 
         Map<String, String> params = SearchHandler.parseQuery(exchange.getRequestURI());
-        String pathStr = params.get("path");
-        if (pathStr == null || pathStr.trim().isEmpty()) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Missing 'path' parameter\"}");
-            return;
-        }
-
-        // 安全检查: 原始输入不允许包含路径穿越序列 (..)
-        if (pathStr.contains("..")) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Invalid path\"}");
-            return;
-        }
-
-        Path filePath;
+        WebFileAccess.Resolved file;
         try {
-            filePath = Paths.get(pathStr).toAbsolutePath().normalize();
-        } catch (Exception e) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Invalid path\"}");
+            file = access.resolve(params.get("path"));
+        } catch (WebFileAccess.DeniedException denied) {
+            denied.send(exchange);
             return;
         }
 
-        if (!Files.exists(filePath)) {
-            SearchHandler.sendJson(exchange, 404, "{\"error\":\"File not found\"}");
-            return;
-        }
-        if (Files.isDirectory(filePath)) {
-            String name = filePath.getFileName() != null ? filePath.getFileName().toString() : filePath.toString();
-            String json = "{\"path\":\"" + SearchHandler.escapeJson(filePath.toString()) + "\","
+        Path filePath = file.real();
+        String shownPath = file.requested().toString();
+        if (file.isDirectory()) {
+            String name = file.name();
+            String json = "{\"path\":\"" + SearchHandler.escapeJson(shownPath) + "\","
                     + "\"name\":\"" + SearchHandler.escapeJson(name) + "\","
                     + "\"directory\":true,\"text\":\"[Directory]\"}";
             SearchHandler.sendJson(exchange, 200, json);
@@ -79,7 +69,7 @@ class PreviewHandler implements HttpHandler {
         }
 
         if (read <= 0) {
-            String json = "{\"path\":\"" + SearchHandler.escapeJson(filePath.toString()) + "\","
+            String json = "{\"path\":\"" + SearchHandler.escapeJson(shownPath) + "\","
                     + "\"text\":\"\",\"truncated\":false}";
             SearchHandler.sendJson(exchange, 200, json);
             return;
@@ -94,7 +84,7 @@ class PreviewHandler implements HttpHandler {
 
         if (binary) {
             SearchHandler.sendJson(exchange, 200,
-                    "{\"path\":\"" + SearchHandler.escapeJson(filePath.toString()) + "\","
+                    "{\"path\":\"" + SearchHandler.escapeJson(shownPath) + "\","
                     + "\"text\":\"[Binary file – no text preview]\",\"truncated\":false}");
             return;
         }
@@ -103,7 +93,7 @@ class PreviewHandler implements HttpHandler {
         String text = new String(buf, 0, read, cs);
         boolean truncated = Files.size(filePath) > MAX_PREVIEW_BYTES;
 
-        String json = "{\"path\":\"" + SearchHandler.escapeJson(filePath.toString()) + "\","
+        String json = "{\"path\":\"" + SearchHandler.escapeJson(shownPath) + "\","
                 + "\"text\":\"" + SearchHandler.escapeJson(text) + "\","
                 + "\"truncated\":" + truncated + "}";
         SearchHandler.sendJson(exchange, 200, json);

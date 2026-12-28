@@ -665,6 +665,7 @@
     // Fetch from /api/text which detects encoding server-side and returns UTF-8
     fetch('/api/text?path=' + encodeURIComponent(filePath), { signal: ac.signal })
       .then(function(resp) {
+        if (resp.status === 403) throw new Error('This file is outside the folders selected for indexing');
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         var wasTruncated = resp.headers.get('X-Truncated') === 'true';
         var detectedCharset = resp.headers.get('X-Detected-Charset') || 'unknown';
