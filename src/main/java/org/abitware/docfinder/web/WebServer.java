@@ -111,14 +111,15 @@ public class WebServer {
                     // 端口顺延后分享链接必须指向实际端口；若在 server 字段发布前用
                     // getBaseUrl()，会退回配置端口，生成的链接全都打不开。
                     String base = baseUrlForPort(s.getAddress().getPort());
-                    ShareHandler shareHandler = new ShareHandler(shareManager, base);
                     SourceManager sourceManager = new SourceManager();
+                    WebFileAccess fileAccess = new WebFileAccess(sourceManager::loadSearchRoots);
+                    ShareHandler shareHandler = new ShareHandler(shareManager, base, fileAccess);
 
                     s.createContext("/api/search",  new SearchHandler(() -> searchService));
                     s.createContext("/api/sources", new SourcesHandler(sourceManager::loadSearchRoots));
-                    s.createContext("/api/preview", new PreviewHandler());
-                    s.createContext("/api/file",    new FileServeHandler());
-                    s.createContext("/api/text",    new TextServeHandler());
+                    s.createContext("/api/preview", new PreviewHandler(fileAccess));
+                    s.createContext("/api/file",    new FileServeHandler(fileAccess));
+                    s.createContext("/api/text",    new TextServeHandler(fileAccess));
                     s.createContext("/api/share",   shareHandler);
                     s.createContext("/share/",      new StaticHandler()); // public share pages → share.html
                     s.createContext("/web/",        new StaticHandler()); // bundled JS / CSS

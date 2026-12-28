@@ -14,7 +14,6 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -28,6 +27,8 @@ import java.util.ArrayList;
  * <p>The handler reads the raw bytes, detects the encoding using statistical
  * analysis (BOM, byte-pattern heuristics), converts the content to UTF-8,
  * and serves it as {@code text/plain; charset=utf-8}.
+ *
+ * <p>Only files inside the configured index sources are served, see {@link WebFileAccess}.
  *
  * <p>An optional query parameter {@code limit} caps the number of bytes read
  * (default 512 KB). The response header {@code X-Detected-Charset} reports the
@@ -43,6 +44,12 @@ class TextServeHandler implements HttpHandler {
 
     private static final int DEFAULT_LIMIT = 512 * 1024; // 512 KB
 
+    private final WebFileAccess access;
+
+    TextServeHandler(WebFileAccess access) {
+        this.access = access;
+    }
+
     @Override
     public void handle(HttpExchange exchange) throws IOException {
         if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
@@ -51,29 +58,15 @@ class TextServeHandler implements HttpHandler {
         }
 
         Map<String, String> params = SearchHandler.parseQuery(exchange.getRequestURI());
-        String pathStr = params.get("path");
-        if (pathStr == null || pathStr.trim().isEmpty()) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Missing 'path' parameter\"}");
-            return;
-        }
-        if (pathStr.contains("..")) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Invalid path\"}");
-            return;
-        }
-
-        Path filePath;
+        WebFileAccess.Resolved file;
         try {
-            filePath = Paths.get(pathStr).toAbsolutePath().normalize();
-        } catch (Exception e) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Invalid path\"}");
+            file = access.resolveFile(params.get("path"));
+        } catch (WebFileAccess.DeniedException denied) {
+            denied.send(exchange);
             return;
         }
 
-        if (!Files.exists(filePath) || Files.isDirectory(filePath)) {
-            SearchHandler.sendJson(exchange, 404, "{\"error\":\"File not found\"}");
-            return;
-        }
-
+        Path filePath = file.real();
         int limit = DEFAULT_LIMIT;
         String limitStr = params.get("limit");
         if (limitStr != null) {

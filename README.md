@@ -249,7 +249,7 @@ complete dependency list and exact versions.
 `ConfigManager` web server settings:
 - `web.enabled` — enable/disable web server (default: false)
 - `web.port` — web server port (default: 7070)
-- `web.bindAddress` — bind address (default: 127.0.0.1)
+- `web.bindAddress` — bind address (default: 127.0.0.1). There is no login: if you open it to a network, everyone there can search, preview and share the files in your source folders. Files outside those folders are never served.
 
 ---
 

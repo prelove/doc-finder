@@ -5,7 +5,6 @@ import com.sun.net.httpserver.HttpHandler;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
 import java.util.*;
 
 /**
@@ -28,11 +27,13 @@ import java.util.*;
 class ShareHandler implements HttpHandler {
 
     private final ShareManager manager;
+    private final WebFileAccess access;
     /** Base URL (scheme + host + port) injected at construction so share links are absolute. */
     private volatile String baseUrl;
 
-    ShareHandler(ShareManager manager, String baseUrl) {
+    ShareHandler(ShareManager manager, String baseUrl, WebFileAccess access) {
         this.manager = manager;
+        this.access = access;
         this.baseUrl = baseUrl == null ? "" : baseUrl;
     }
 
@@ -88,17 +89,11 @@ class ShareHandler implements HttpHandler {
     private void handleCreate(HttpExchange exchange) throws IOException {
         Map<String, String> params = readParams(exchange);
 
-        String filePath = params.get("path");
-        if (filePath == null || filePath.trim().isEmpty() || filePath.contains("..")) {
-            SearchHandler.sendJson(exchange, 400, "{\"error\":\"Invalid or missing path\"}");
-            return;
-        }
-        Path p;
-        try { p = Paths.get(filePath).toAbsolutePath().normalize(); }
-        catch (Exception e) { SearchHandler.sendJson(exchange, 400, "{\"error\":\"Invalid path\"}"); return; }
-
-        if (!Files.exists(p) || Files.isDirectory(p)) {
-            SearchHandler.sendJson(exchange, 404, "{\"error\":\"File not found\"}");
+        WebFileAccess.Resolved file;
+        try {
+            file = access.resolveFile(params.get("path"));
+        } catch (WebFileAccess.DeniedException denied) {
+            denied.send(exchange);
             return;
         }
 
@@ -107,7 +102,7 @@ class ShareHandler implements HttpHandler {
         int maxDownloads = parseIntOrDefault(params.get("maxDownloads"), 0);
 
         ShareManager.ShareEntry entry = manager.createShare(
-                p.toString(), expiryHours, password.isEmpty() ? null : password, maxDownloads);
+                file.requested().toString(), expiryHours, password.isEmpty() ? null : password, maxDownloads);
 
         String url = baseUrl + "/share/" + entry.token;
         String json = "{"
@@ -162,8 +157,9 @@ class ShareHandler implements HttpHandler {
             SearchHandler.sendJson(exchange, 410, "{\"error\":\"Share has expired\"}");
             return;
         }
-        Path fp = Paths.get(e.filePath);
-        String name = fp.getFileName() != null ? fp.getFileName().toString() : e.filePath;
+        WebFileAccess.Resolved file = resolveShared(exchange, e);
+        if (file == null) return;
+        String name = file.name();
         String json = "{"
                 + "\"token\":\"" + token + "\","
                 + "\"name\":\"" + SearchHandler.escapeJson(name) + "\","
@@ -199,15 +195,12 @@ class ShareHandler implements HttpHandler {
             }
         }
 
-        Path filePath = Paths.get(e.filePath).toAbsolutePath().normalize();
-        if (!Files.exists(filePath) || Files.isDirectory(filePath)) {
-            SearchHandler.sendJson(exchange, 404, "{\"error\":\"File no longer available\"}");
-            return;
-        }
+        WebFileAccess.Resolved file = resolveShared(exchange, e);
+        if (file == null) return;
 
         // HEAD: validate credentials and return headers only (no body, no download count increment)
         if ("HEAD".equals(exchange.getRequestMethod().toUpperCase())) {
-            exchange.getResponseHeaders().add("Content-Type", FileServeHandler.guessMime(filePath.getFileName().toString()));
+            exchange.getResponseHeaders().add("Content-Type", FileServeHandler.guessMime(file.name()));
             exchange.getResponseHeaders().add("Access-Control-Allow-Origin", "*");
             exchange.sendResponseHeaders(200, -1);
             return;
@@ -215,15 +208,30 @@ class ShareHandler implements HttpHandler {
 
         manager.recordDownload(token);
 
-        String filename = filePath.getFileName() != null ? filePath.getFileName().toString() : "file";
+        String filename = file.name();
         // Serve without forced download so the viewer can embed it
         exchange.getResponseHeaders().add("Content-Disposition",
-                "inline; filename=\"" + filename.replace("\"", "'") + "\"");
+                FileServeHandler.contentDisposition("inline", filename));
         exchange.getResponseHeaders().add("Access-Control-Allow-Origin", "*");
-        FileServeHandler.serveFile(exchange, filePath, null);
+        FileServeHandler.serveFile(exchange, file.real(), null, filename);
     }
 
     // -------------------------------------------------------------------------
+
+    /**
+     * 分享创建后来源可能已移除，旧版本也可能为来源之外的文件建过链接，所以每次访问都重新校验。
+     * 不可用时发送响应并返回 null；对外不区分原因，避免向持链接者透露服务器目录配置。
+     */
+    private WebFileAccess.Resolved resolveShared(HttpExchange exchange, ShareManager.ShareEntry e)
+            throws IOException {
+        try {
+            return access.resolveFile(e.filePath);
+        } catch (WebFileAccess.DeniedException denied) {
+            if (denied.status == 503) denied.send(exchange);
+            else SearchHandler.sendJson(exchange, 404, "{\"error\":\"File no longer available\"}");
+            return null;
+        }
+    }
 
     /** Reads params from query string (GET) or application/x-www-form-urlencoded body (POST). */
     private static Map<String, String> readParams(HttpExchange exchange) throws IOException {

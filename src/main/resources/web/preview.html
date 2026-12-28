@@ -444,6 +444,7 @@
       signal: abortController.signal
     })
       .then(function(resp) {
+        if (resp.status === 403) throw new Error('This file is outside the folders selected for indexing');
         if (!resp.ok) throw new Error('HTTP ' + resp.status + ': ' + resp.statusText);
         var wasTruncated = resp.headers.get('X-Truncated') === 'true';
         var detectedCharset = resp.headers.get('X-Detected-Charset') || 'unknown';
