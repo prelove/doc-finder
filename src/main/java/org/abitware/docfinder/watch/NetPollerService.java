@@ -253,6 +253,7 @@ public class NetPollerService implements AutoCloseable {
                 @Override public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) throws IOException {
                     if (!LuceneIndexer.shouldIndexPath(path, indexDir, settings)) return FileVisitResult.CONTINUE;
                     // FOLLOW_LINKS 下仍得到链接自身的属性，说明目标无法访问。
+                    if (path.equals(root) && attrs.isSymbolicLink()) throw new NoSuchFileException(path.toString(), null, "source link target is unavailable");
                     if (round.indexedBaseline && attrs.isSymbolicLink()) stats.brokenLinks.add(Paths.get(Utils.normalizeForIndex(path)));
                     else record(path, attrs);
                     return FileVisitResult.CONTINUE;

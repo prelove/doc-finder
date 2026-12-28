@@ -103,6 +103,19 @@ class StartupCatchUpTest {
     }
 
     @Test
+    void shouldFailWithoutDeletingWhenSourceLinkTargetIsOffline() throws Exception {
+        assumeTrue(posix());
+        Path target = Files.createDirectory(temp.resolve("target"));
+        source = Files.createSymbolicLink(temp.resolve("linked-source"), target);
+        Path file = write(source.resolve("kept.dat"));
+        buildIndex();
+        Files.move(target, temp.resolve("target-offline"));
+
+        assertEquals(ReconcileResult.FAILED, reconcile());
+        assertTrue(hasPath(file));
+    }
+
+    @Test
     void shouldNotRescanContinuouslyAfterPartialCatchUp() throws Exception {
         Path folder = Files.createDirectory(source.resolve("locked"));
         buildIndex();
