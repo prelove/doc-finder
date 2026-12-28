@@ -155,6 +155,7 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
 					() -> new org.abitware.docfinder.index.ConfigManager().loadIndexSettings(),
 					this::onIndexCommit);
 	private ExtractionFailuresDialog extractionFailuresDialog;
+	private LogViewer logViewer;
 	private final JToggleButton previewToggle = new JToggleButton("Preview");
 	private int lastDividerLocation = -1;
 
@@ -3109,7 +3110,12 @@ public class MainWindow extends JFrame implements MenuBarPanel.MenuListener {
 
     @Override
     public void onShowLogViewer() {
-        new org.abitware.docfinder.ui.LogViewer(this).setVisible(true);
+        if (logViewer == null || !logViewer.isDisplayable()) {
+            logViewer = new LogViewer(this);
+        }
+        logViewer.setVisible(true);
+        logViewer.setExtendedState(logViewer.getExtendedState() & ~java.awt.Frame.ICONIFIED);
+        logViewer.toFront();
     }
 
     @Override

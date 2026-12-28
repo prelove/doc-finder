@@ -218,6 +218,7 @@ _Enjoy lightning‑fast local search!_
 
 - Use **Help → View Log** to open a live, auto-scrolling log viewer.
 - Viewer defaults to **tail -f 1000 lines** for readability/performance.
+- New lines are appended as they are written. Scroll up, click or select text to hold the view while new lines keep arriving below; scroll back to the bottom or tick **Auto-scroll** to follow again.
 - Use **Show More (+1000)** to load more history and **Reset Tail** to return to 1000.
 - Use **Clear** to clear current viewer text quickly (does not delete the log file).
 - Log file path: `./.docfinder/logs/docfinder.log`.
