@@ -62,7 +62,7 @@ public class LuceneIndexer implements AutoCloseable {
     private static final String KIND_FILE = "file";
     private static final String KIND_FOLDER = "folder";
     private static final int DEFAULT_MAX_CHARS = 1_000_000;
-    /** 一个批次最多两个互不重叠的 source 遍历虚拟线程。 */
+    /** 一个批次最多两个互不重叠的 source 遍历线程。 */
     static final int MAX_SOURCE_WALKERS = 2;
     /** JVM 内全量索引共用的在途任务上限：8 = 解析进程数 4 × 2，覆盖 4 个
      *  正在解析加约 4 个等待/构建/写入中的文件；文件和目录文档都计入。
@@ -1109,10 +1109,12 @@ public class LuceneIndexer implements AutoCloseable {
     static final class BatchOptions {
         Scheduling scheduling = Scheduling.PARALLEL;
         Semaphore permits = INDEX_TASK_PERMITS;
-        // 具名每任务虚拟线程执行器；不是固定大小的虚拟线程池。
+        // 必须用平台线程：Lucene 在 synchronized 内等待 ReentrantLock，JDK 21 的
+        // 虚拟线程此时会固定载体线程；载体占满后，已获得该锁的虚拟线程得不到
+        // 调度，整个索引永久卡死。线程数由在途许可与 source 上限约束，约 10 个。
         Supplier<ExecutorService> executorFactory =
-                () -> Executors.newThreadPerTaskExecutor(
-                        Thread.ofVirtual().name("docfinder-index-", 0).factory());
+                () -> Executors.newCachedThreadPool(
+                        Thread.ofPlatform().daemon(true).name("docfinder-index-", 0).factory());
         BatchObserver observer = BatchObserver.NOOP;
         ExtractFn extractor = IsolatedFileAccess::extract;
     }
@@ -1134,7 +1136,7 @@ public class LuceneIndexer implements AutoCloseable {
     /**
      * 一次 indexFolder/indexFolders 调用创建并关闭的批处理会话：
      * 持有取消标记、访问计数、按阶段分类的错误计数与 ≤32 个样本、
-     * 正在执行的线程集合与（PARALLEL 下）具名虚拟线程执行器。
+     * 正在执行的线程集合与（PARALLEL 下）具名平台线程执行器。
      */
     final class BatchIndexSession implements IndexErrorSink {
         final BatchOptions options = batchOptions;
