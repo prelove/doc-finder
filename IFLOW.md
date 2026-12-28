@@ -1,14 +1,14 @@
 # DocFinder - iFlow Context Guide
 
 ## Project Overview
-DocFinder is a cross-platform desktop file search utility written in Java 8, providing fast local and network file name/content search with a responsive UI. It uses Apache Lucene for indexing, Apache Tika for content extraction, and supports multilingual text analysis (English, Chinese, Japanese).
+DocFinder is a cross-platform desktop file search utility written in Java 21, providing fast local and network file name/content search with a responsive UI. It uses Apache Lucene for indexing, Apache Tika for content extraction, and supports multilingual text analysis (English, Chinese, Japanese).
 
 ## Technology Stack
-- **Language**: Java 8 (minimum requirement)
+- **Language**: Java 21 (minimum requirement)
 - **Build Tool**: Maven 3.6+
 - **UI Framework**: Swing with FlatLaf theme library
-- **Search Engine**: Apache Lucene 8.11.2
-- **Content Extraction**: Apache Tika 2.9.2
+- **Search Engine**: Apache Lucene 10.6.0
+- **Content Extraction**: Apache Tika 4.2.0
 - **Global Hotkey**: JNativeHook 2.2.2
 - **Multilingual Support**: SmartChineseAnalyzer + Kuromoji (Japanese)
 
@@ -62,7 +62,7 @@ mvn clean package
 ### Run
 ```bash
 # From command line
-java -jar target/docfinder-1.0.0.jar
+java -jar target/docfinder-3.0.1.jar
 
 # Windows batch script
 run-docfinder.bat
