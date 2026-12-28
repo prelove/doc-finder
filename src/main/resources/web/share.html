@@ -4,6 +4,7 @@
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>DocFinder &ndash; Shared File</title>
+  <link rel="stylesheet" href="/web/markdown-preview.css"/>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -124,6 +125,7 @@
   <div id="viewerContainer"></div>
 </div>
 
+<script src="/web/markdown-preview.js"></script>
 <script>
 (function() {
   'use strict';
@@ -339,11 +341,14 @@
         return resp.text();
       })
       .then(function(text) {
-        hideLoading();
-        var escapedText = escapeHtml(text);
-        var highlightedText = applySyntaxHighlighting(escapedText, ext);
-        viewerContainer.className = 'text-mode';
-        viewerContainer.innerHTML = '<pre>' + highlightedText + '</pre>';
+        if (window.DocFinderMarkdown && DocFinderMarkdown.isMarkdown(ext)) {
+          // No path: a share gives access to this one file, not to files next to it.
+          return DocFinderMarkdown.render(viewerContainer, text).then(hideLoading, function(err) {
+            console.warn('Markdown renderer unavailable, showing plain text:', err);
+            showPlainText(text);
+          });
+        }
+        showPlainText(text);
       })
       .catch(function(err) {
         hideLoading();
@@ -353,6 +358,14 @@
           '<button onclick="document.getElementById(\'downloadBtn\').click()">Download File</button>' +
           '</div>';
       });
+
+    function showPlainText(text) {
+      hideLoading();
+      var escapedText = escapeHtml(text);
+      var highlightedText = applySyntaxHighlighting(escapedText, ext);
+      viewerContainer.className = 'text-mode';
+      viewerContainer.innerHTML = '<pre>' + highlightedText + '</pre>';
+    }
   }
 
   function mountImagePreview(fileUrl, fileName) {

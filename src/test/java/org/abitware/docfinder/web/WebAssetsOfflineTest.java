@@ -23,7 +23,12 @@ class WebAssetsOfflineTest {
         "/web/vendor/js-preview/docx/lib/index.umd.js",
         "/web/vendor/js-preview/excel/lib/index.css",
         "/web/vendor/js-preview/excel/lib/index.umd.js",
-        "/web/vendor/jschardet/dist/jschardet.min.js"
+        "/web/vendor/jschardet/dist/jschardet.min.js",
+        "/web/markdown-preview.css",
+        "/web/markdown-preview.js",
+        "/web/vendor/marked/marked.umd.js",
+        "/web/vendor/dompurify/purify.min.js",
+        "/web/vendor/mermaid/mermaid.min.js"
     );
 
     @Test
@@ -42,6 +47,21 @@ class WebAssetsOfflineTest {
         for (String resource : REQUIRED_LOCAL_ASSETS) {
             assertNotNull(getClass().getResourceAsStream(resource), "Missing bundled asset: " + resource);
         }
+    }
+
+    /** Static presence check only; rendering is verified in a real browser. */
+    @Test
+    void shouldRenderMarkdownInEveryPreviewPage() throws IOException {
+        for (String page : WEB_PAGES) {
+            String html = readResource(page);
+            assertTrue(html.contains("src=\"/web/markdown-preview.js\""), "renderer not loaded in " + page);
+            assertTrue(html.contains("href=\"/web/markdown-preview.css\""), "styles not loaded in " + page);
+            assertTrue(html.contains("DocFinderMarkdown.render("), "Markdown not rendered in " + page);
+        }
+        String renderer = readResource("/web/markdown-preview.js");
+        assertFalse(renderer.contains("http://") || renderer.contains("https://"), "renderer must work offline");
+        assertTrue(renderer.contains("DOMPurify.sanitize("), "untrusted Markdown must be sanitized");
+        assertTrue(renderer.contains("securityLevel: 'strict'"), "Mermaid must stay in strict mode");
     }
 
     /**
